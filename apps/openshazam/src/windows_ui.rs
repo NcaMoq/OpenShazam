@@ -1,4 +1,5 @@
-//! Windows-native UI host: Win32 tray/popup and Direct2D/DirectWrite renderer.
+//! Windows-native UI host: Win32 tray/input plus a Windows Composition scene,
+//! with Direct2D/DirectWrite used to rasterize content into Composition surfaces.
 //!
 //! Win32 owns the tray, popup and input. Product recognition enters only
 //! through the typed controller API and WASAPI loopback.
@@ -39,17 +40,15 @@ use result_overlay::{
 };
 mod artwork_network;
 mod artwork_state;
-mod layered_surface;
-#[cfg(test)]
-use layered_surface::layered_surface_pixel_len;
-use layered_surface::LayeredSurface;
 mod hit_testing;
 use hit_testing::{
     clear_history_hover, history_row_index_at, hovered_history_row_for_cursor, main_hit_test,
     MainHit,
 };
 #[cfg(test)]
-use hit_testing::{point_in_rect, result_card_link_hit, visible_history_row_hit};
+use hit_testing::{
+    point_in_rect, result_card_link_hit, settings_button_hit, visible_history_row_hit,
+};
 mod appearance;
 #[cfg(test)]
 use appearance::theme_from_foreground_rgb;
@@ -89,25 +88,39 @@ mod history;
 #[cfg(test)]
 use history::{format_history_date_label, resolve_history_timestamp};
 mod history_motion;
-use history_motion::{
-    advance_history_scroll, history_offset_after_insert, history_scroll_easing,
-    history_scroll_offset_after_wheel, history_scroll_offset_at, sample_history_scroll,
-    HistoryScrollAnimation, HISTORY_SCROLL_TRANSITION,
-};
 #[cfg(test)]
-use history_motion::{history_content_height, history_max_scroll_offset};
+use history_motion::history_max_scroll_offset;
+use history_motion::{
+    advance_history_scroll, history_content_height, history_offset_after_insert,
+    history_scroll_easing, history_scroll_offset_after_wheel, history_scroll_offset_at,
+    sample_history_scroll, HistoryScrollAnimation, HISTORY_SCROLL_TRANSITION,
+};
 mod history_scroll_overlay;
 use history_scroll_overlay::CompositionHistoryScrollOverlay;
 mod history_sync;
 use history_sync::{
-    request_history_artwork_at_offset, restore_history_tracks, update_settings_history,
+    popup_history_tracks, request_history_artwork_at_offset, restore_history_tracks,
+    update_settings_history, POPUP_HISTORY_LIMIT,
 };
 mod composition_result_overlay;
 use composition_result_overlay::{
     copy_panel_pixels_into, overlay_surface_error, CompositionResultOverlay,
 };
+mod composition_image;
+use composition_image::CompositionImage;
+mod composition_feedback;
+mod composition_texture_upload;
+use composition_feedback::{CompositionFeedback, FeedbackState};
+mod composition_frame;
+use composition_frame::{CompositionFrame, CompositionFrameDrawing};
+mod composition_raster_target;
+use composition_raster_target::CompositionRasterTarget;
 mod composition_history_overlay;
 use composition_history_overlay::{composition_history_viewport_offset, CompositionHistoryOverlay};
+mod composition_history_text;
+use composition_history_text::CompositionHistoryTextOverlay;
+mod composition_history_rows;
+use composition_history_rows::CompositionHistoryRows;
 mod no_match_icon;
 use no_match_icon::{make_no_match_icon_geometry, no_match_icon_rect};
 #[cfg(test)]
@@ -133,13 +146,16 @@ use composition_primitives::{
     SHZ_LOGO_CANVAS_SIZE, SHZ_LOGO_SOURCE_SIZE, SHZ_LOGO_STROKE_WIDTH, SHZ_LOGO_TOP_PATH,
 };
 use composition_status::CompositionStatusText;
+pub(crate) mod internal_log;
+use internal_log::log_internal_error;
 mod localization;
 #[cfg(test)]
 use history::HistoryTimestampSource;
 use history::{refresh_history_date_labels, Track};
 use localization::{
-    directwrite_locale, localized_ui_text, no_match_copy, set_ui_language, timeout_copy,
-    ui_language, UiLanguage, UiTextKey,
+    directwrite_locale, localized_recognition_error, localized_ui_error, localized_ui_text,
+    no_match_copy, set_ui_language, timeout_copy, ui_language, RecognitionErrorText, UiErrorText,
+    UiLanguage, UiTextKey,
 };
 
 mod page_link;
@@ -166,7 +182,7 @@ use update::{
     advance_pending_update_install, begin_update_check, begin_update_download,
     cancel_and_join_update_workers, cancel_pending_automatic_update_install,
     drain_update_worker_completions, handle_update_install_confirmation,
-    resume_auto_shazam_after_update, set_update_status, UpdateInstallConfirmationPayload,
+    resume_auto_shazam_after_update, set_update_error, UpdateInstallConfirmationPayload,
     UpdateStatus,
 };
 mod status_text;
@@ -190,18 +206,14 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-                    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
-                    D2D_RECT_F, D2D_SIZE_U,
+                    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+                    D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
                 },
-                ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry,
-                ID2D1HwndRenderTarget, ID2D1Layer, ID2D1LinearGradientBrush, ID2D1RenderTarget,
-                ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-                D2D1_COMBINE_MODE_UNION, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-                D2D1_LAYER_OPTIONS_NONE, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-                D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry, ID2D1Layer,
+                ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                D2D1_BITMAP_PROPERTIES, D2D1_COMBINE_MODE_INTERSECT, D2D1_COMBINE_MODE_UNION,
+                D2D1_LAYER_OPTIONS_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
             },
             DirectWrite::{
                 IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL,
@@ -237,7 +249,8 @@ use windows::{
                 WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE,
                 WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SHOWWINDOW,
                 WM_SIZE, WM_THEMECHANGED, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGED,
-                WM_WINDOWPOSCHANGING, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+                WM_WINDOWPOSCHANGING, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+                WS_VISIBLE,
             },
         },
     },
@@ -509,6 +522,28 @@ enum MainPhase {
 mod app_state;
 use app_state::AppState;
 
+pub(crate) fn startup_error_dialog_message(error: &(dyn std::error::Error + 'static)) -> String {
+    let code = error
+        .downcast_ref::<windows::core::Error>()
+        .map(|error| error.code().0);
+    log_internal_error("ui.startup_failed", code);
+    localized_ui_error(
+        UiErrorText::Startup,
+        preferences::load_ui_language_preference(),
+    )
+    .to_owned()
+}
+
+fn set_internal_ui_error(
+    app: &mut AppState,
+    event: &'static str,
+    code: Option<i32>,
+    text: UiErrorText,
+) {
+    log_internal_error(event, code);
+    app.message = Some(localized_ui_error(text, ui_language()).to_owned());
+}
+
 #[derive(Clone, Copy)]
 struct PopupWindowPlacement {
     x: i32,
@@ -677,21 +712,37 @@ fn composition_pixel_size(dip: f32, dpi: u32) -> Option<u32> {
 enum StatusTextLabel {
     Ready,
     AutoStart,
+    AutoStarting,
     AutoOn,
     AutoTurnOff,
+    Starting,
+    Cancelling,
     Listening,
 }
 
 impl StatusTextLabel {
     fn text(self, language: UiLanguage) -> &'static str {
+        if self == Self::AutoStarting {
+            return "Auto Shazam";
+        }
         let key = match self {
             Self::Ready => UiTextKey::Ready,
             Self::AutoStart => UiTextKey::AutoStartStatus,
+            Self::AutoStarting => unreachable!("handled above"),
             Self::AutoOn => UiTextKey::AutoOn,
             Self::AutoTurnOff => UiTextKey::AutoTurnOff,
+            Self::Starting => UiTextKey::Starting,
+            Self::Cancelling => UiTextKey::Cancelling,
             Self::Listening => UiTextKey::Listening,
         };
         localized_ui_text(key, language)
+    }
+
+    fn composition_vertical_offset(self) -> f32 {
+        match self {
+            Self::AutoStarting | Self::Starting | Self::Cancelling => 1.0,
+            _ => 0.0,
+        }
     }
 }
 
@@ -710,11 +761,34 @@ fn status_text_snapshot(
         MainPhase::Ready | MainPhase::Error { .. } | MainPhase::Matched { .. } => {
             Some(StatusCycle::Ready)
         }
-        MainPhase::Listening {
+        MainPhase::Starting {
             mode: CaptureMode::Auto,
             ..
+        } => {
+            return StatusTextSnapshot {
+                current: Some(StatusTextLabel::AutoStarting),
+                previous: None,
+                transition_started_at: None,
+            };
         }
-        | MainPhase::Starting {
+        MainPhase::Starting {
+            mode: CaptureMode::Manual,
+            ..
+        } => {
+            return StatusTextSnapshot {
+                current: Some(StatusTextLabel::Starting),
+                previous: None,
+                transition_started_at: None,
+            };
+        }
+        MainPhase::Cancelling { .. } => {
+            return StatusTextSnapshot {
+                current: Some(StatusTextLabel::Cancelling),
+                previous: None,
+                transition_started_at: None,
+            };
+        }
+        MainPhase::Listening {
             mode: CaptureMode::Auto,
             ..
         } => Some(StatusCycle::Auto),
@@ -728,14 +802,7 @@ fn status_text_snapshot(
                 transition_started_at: None,
             };
         }
-        MainPhase::Starting {
-            mode: CaptureMode::Manual,
-            ..
-        }
-        | MainPhase::Cancelling { .. }
-        | MainPhase::NoMatch { .. }
-        | MainPhase::Offline { .. }
-        | MainPhase::Timeout { .. } => None,
+        MainPhase::NoMatch { .. } | MainPhase::Offline { .. } | MainPhase::Timeout { .. } => None,
     };
     let Some(cycle) = cycle else {
         return StatusTextSnapshot::default();
@@ -787,14 +854,16 @@ fn composition_outer_ripples_visible(mode: TaggingMode) -> bool {
 enum CompositionSceneLayer {
     Tagging,
     HistoryScrollOverlay,
+    HistoryRows,
     HistoryOverlay,
     ResultOverlay,
 }
 
-fn composition_scene_layer_order() -> [CompositionSceneLayer; 4] {
+fn composition_scene_layer_order() -> [CompositionSceneLayer; 5] {
     [
         CompositionSceneLayer::Tagging,
         CompositionSceneLayer::HistoryScrollOverlay,
+        CompositionSceneLayer::HistoryRows,
         CompositionSceneLayer::HistoryOverlay,
         CompositionSceneLayer::ResultOverlay,
     ]
@@ -887,7 +956,6 @@ fn fallback_match_artwork_rect(frame: D2D_RECT_F) -> D2D_RECT_F {
 // when preserving its derived x=172 leading edge (UI-3.2).
 const RESULT_DETAILS_LEFT: f32 = 172.0;
 const RESULT_DETAILS_RIGHT: f32 = 336.0;
-const RESULT_DETAILS_CENTER_Y: f32 = 95.0;
 const RESULT_TITLE_MIN_HEIGHT: f32 = 24.0;
 const RESULT_TITLE_MAX_LINES: f32 = 3.0;
 const RESULT_ARTIST_MIN_HEIGHT: f32 = 18.0;
@@ -897,11 +965,14 @@ const RESULT_DETAILS_TITLE_ARTIST_GAP: f32 = 5.0;
 
 fn result_details_rects(
     panel_top: f32,
+    edge: ArrowEdge,
     title_height: f32,
     artist_height: f32,
 ) -> ResultDetailsRects {
     let total_height = title_height + RESULT_DETAILS_TITLE_ARTIST_GAP + artist_height;
-    let title_top = panel_top + RESULT_DETAILS_CENTER_Y - total_height * 0.5;
+    let artwork = result_artwork_rect(panel_top, edge);
+    let artwork_center_y = (artwork.top + artwork.bottom) * 0.5;
+    let title_top = artwork_center_y - total_height * 0.5;
     let title_bottom = title_top + title_height;
     let artist_top = title_bottom + RESULT_DETAILS_TITLE_ARTIST_GAP;
     let artist_bottom = artist_top + artist_height;
@@ -1085,8 +1156,9 @@ unsafe fn create_window(
     if visible {
         style |= WS_VISIBLE;
     }
-    let extended =
-        WS_EX_TOOLWINDOW | WS_EX_LAYERED | windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
+    let extended = WS_EX_TOOLWINDOW
+        | WS_EX_NOREDIRECTIONBITMAP
+        | windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
     // SAFETY: Class/title strings and CreateWindow payload remain live for the
     // synchronous call. WindowDataCreation arbitrates WM_NCCREATE/WM_NCDESTROY
     // ownership if creation re-enters the WndProc or fails.
@@ -1123,7 +1195,7 @@ unsafe fn defer_window_visibility(hwnd: HWND, show: bool) {
     }
     .is_err()
     {
-        eprintln!("OpenShazam could not schedule a window visibility change.");
+        log_internal_error("window.visibility_schedule_failed", None);
     }
 }
 
@@ -1254,24 +1326,27 @@ unsafe fn anchor_popup(app: &mut AppState) -> PopupWindowPlacement {
 
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe fn open_settings(app: &mut AppState) {
-    // Do not initialize or show WinUI from inside the popup's WndProc. Showing
-    // a top-level window synchronously sends activation messages to its owner;
-    // defer it until the current callback has returned to avoid re-entering
-    // this function while it holds &mut AppState.
+    // Do not initialize or show WinUI from inside the popup's WndProc. The
+    // message pump consumes WM_OPEN_SETTINGS before DispatchMessageW and calls
+    // the host after this input callback has returned.
     // SAFETY: `main_hwnd` is owned by the live AppState; the actual WinUI call
     // is deferred until this callback and mutable borrow have ended.
     if unsafe { PostMessageW(Some(app.main_hwnd), WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0)) }.is_err()
     {
-        app.message = Some(format!(
-            "Could not schedule Settings: {}",
-            Error::from_thread()
-        ));
+        let error = Error::from_thread();
+        set_internal_ui_error(
+            app,
+            "ui.settings_schedule_failed",
+            Some(error.code().0),
+            UiErrorText::Settings,
+        );
     }
 }
 
 /// # Safety
-/// `app_ptr` must point to the live AppState for the currently-dispatching main
-/// window and remain allocated until this synchronous WinUI call returns.
+/// `app_ptr` must point to the live AppState owned by the UI message loop and
+/// remain allocated until this synchronous WinUI call returns. Call from the
+/// message pump, outside any WndProc callback or AppState borrow.
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe fn open_settings_after_wndproc(app_ptr: *mut AppState) -> LRESULT {
     if app_ptr.is_null() {
@@ -1295,9 +1370,14 @@ unsafe fn open_settings_after_wndproc(app_ptr: *mut AppState) -> LRESULT {
         if (*app_ptr).settings_host.is_none() {
             match crate::windows_settings::SettingsHost::load() {
                 Ok(host) => (*app_ptr).settings_host = Some(host),
-                Err(error) => {
+                Err(_error) => {
                     (*app_ptr).settings_opening = false;
-                    (*app_ptr).message = Some(error);
+                    set_internal_ui_error(
+                        &mut *app_ptr,
+                        "ui.settings_host_load_failed",
+                        None,
+                        UiErrorText::Settings,
+                    );
                     let owner = (*app_ptr).main_hwnd;
                     let _ = InvalidateRect(Some(owner), None, false);
                     return LRESULT(0);
@@ -1336,10 +1416,12 @@ unsafe fn open_settings_after_wndproc(app_ptr: *mut AppState) -> LRESULT {
         );
         (*app_ptr).settings_opening = false;
         if hr < 0 {
-            (*app_ptr).message = Some(format!(
-                "WinUI 3 Settings failed to open (HRESULT 0x{:08X})",
-                hr as u32
-            ));
+            set_internal_ui_error(
+                &mut *app_ptr,
+                "ui.settings_show_failed",
+                Some(hr),
+                UiErrorText::Settings,
+            );
             let _ = InvalidateRect(Some(owner), None, false);
         } else {
             // Show initializes the WinUI island on the first request; send the
@@ -1400,22 +1482,6 @@ fn current_success_wave_frame(app: &AppState) -> Option<ui_model::WaveFrame> {
         app.ui_levels,
         app.auto_spring,
     ))
-}
-
-fn is_offline_failure(message: &str) -> bool {
-    let normalized = message.to_ascii_lowercase();
-    [
-        "offline",
-        "no internet",
-        "network is unreachable",
-        "connection refused",
-        "could not resolve",
-        "dns error",
-        "接続できません",
-        "インターネットに接続",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(marker))
 }
 
 #[deny(unsafe_op_in_unsafe_fn)]
@@ -1582,8 +1648,8 @@ fn phase_needs_frame_at(phase: &MainPhase, now: Instant) -> bool {
             mode: CaptureMode::Manual,
             ..
         } => false,
-        // Result cards animate on their Composition visual. Only the D2D
-        // layered-surface fallback needs per-frame UI-thread work.
+        // Result cards animate on their Composition visual. Only the
+        // Composition base-frame fallback needs per-frame UI-thread work.
         MainPhase::Matched { .. } => false,
         MainPhase::NoMatch {
             entered_at,
@@ -1633,13 +1699,23 @@ unsafe fn show_main(app: &mut AppState, mut renderer: Option<&mut Renderer>) {
     set_auto_recognition_context(app, RecognitionContext::Foreground);
     if let Some(renderer) = renderer.as_deref_mut() {
         if let Err(error) = renderer.set_popup_opacity(255) {
-            app.message = Some(format!("Popup opacity setup failed: {error}"));
+            set_internal_ui_error(
+                app,
+                "ui.popup_opacity_setup_failed",
+                Some(error.code().0),
+                UiErrorText::Internal,
+            );
         }
         match renderer.start_startup_logo() {
             Ok(complete) => app.startup_animation_pending = !complete,
             Err(error) => {
                 app.startup_animation_pending = false;
-                app.message = Some(format!("Startup logo animation failed: {error}"));
+                set_internal_ui_error(
+                    app,
+                    "ui.startup_animation_failed",
+                    Some(error.code().0),
+                    UiErrorText::Internal,
+                );
             }
         }
     }
@@ -1661,7 +1737,12 @@ unsafe fn show_main(app: &mut AppState, mut renderer: Option<&mut Renderer>) {
             }
             Err(error) => {
                 app.status_text_composition_ready = false;
-                app.message = Some(format!("Composition初期配置に失敗: {error}"));
+                set_internal_ui_error(
+                    app,
+                    "ui.composition_initial_update_failed",
+                    Some(error.code().0),
+                    UiErrorText::Internal,
+                );
             }
         }
     }
@@ -1676,7 +1757,13 @@ unsafe fn show_main(app: &mut AppState, mut renderer: Option<&mut Renderer>) {
     ) {
         app.visible = false;
         set_auto_recognition_context(app, RecognitionContext::Background);
-        app.message = Some(format!("Could not schedule the Shazam window: {error}"));
+        let _ = error;
+        set_internal_ui_error(
+            app,
+            "ui.popup_position_schedule_failed",
+            None,
+            UiErrorText::Internal,
+        );
         // SAFETY: Timer synchronization targets HWNDs owned by this AppState.
         unsafe { sync_main_timers(app) };
         return;
@@ -1848,8 +1935,13 @@ unsafe fn process_main_hit(app: &mut AppState, hit: MainHit) {
                     WM_OPEN_TRACK_PAGE,
                     url,
                 ) {
-                    eprintln!("OpenShazam could not schedule the Shazam page: {error}");
-                    app.message = Some("Could not open the track page".to_owned());
+                    let _ = error;
+                    set_internal_ui_error(
+                        app,
+                        "ui.track_page_schedule_failed",
+                        None,
+                        UiErrorText::TrackPage,
+                    );
                 }
             }
         }

@@ -8,20 +8,25 @@ use super::{
     composition_scale_for_dpi, composition_scene_layer_order,
     create_composition_clip_from_d2d_geometry, create_popup_outline_geometry,
     create_scalar_transition, create_scale_transition, create_vector2_scale_transition,
-    make_auto_shadow_circle_visuals, make_auto_shadow_outline_mask,
+    history_first_insert_progress, make_auto_shadow_circle_visuals, make_auto_shadow_outline_mask,
     make_button_border_arc_geometry, make_inverse_circle_clip, make_inverse_circle_clip_at,
-    make_no_match_icon_geometry, no_match_icon_rect, overlay_surface_error, popup_outline_center,
-    result_overlay_intersects_header, ui_model, AnimationIterationBehavior, ArrowEdge,
-    CompositionBorderMode, CompositionColorBrush, CompositionEllipseGeometry,
-    CompositionGeometricClip, CompositionHistoryOverlay, CompositionHistoryScrollOverlay,
+    make_no_match_icon_geometry, native_icon_layout, no_match_icon_rect, overlay_surface_error,
+    popup_base_color, popup_outline_center, result_overlay_intersects_header, ui_model,
+    AnimationIterationBehavior, ArrowEdge, CompositionBorderMode, CompositionColorBrush,
+    CompositionEllipseGeometry, CompositionFeedback, CompositionFrame, CompositionFrameDrawing,
+    CompositionGeometricClip, CompositionHistoryOverlay, CompositionHistoryRows,
+    CompositionHistoryScrollOverlay, CompositionHistoryTextOverlay, CompositionImage,
     CompositionLogo, CompositionResultOverlay, CompositionRootLayer, CompositionSceneLayer,
     CompositionSpriteShape, CompositionStatusText, CompositionSurfaceBrush,
     CompositionVisualSurface, Compositor, ContainerVisual, CubicBezierEasingFunction,
-    DesktopWindowTarget, DropShadow, InsetClip, ResultOverlayMotionAnimation,
-    ScalarKeyFrameAnimation, ShapeVisual, SpriteVisual, StatusTextSnapshot, TaggingMode, Theme,
-    UiLevels, Vector2KeyFrameAnimation, Vector3KeyFrameAnimation, AUTO_SHADOW_DISPLAY_BOUNDS,
-    BUTTON_CLEAR_DIAMETER, BUTTON_SIZE, BUTTON_TOP, BUTTON_X, CONTENT_WIDTH, INNER_MASK_BOUNDS,
-    MAIN_WINDOW_HEIGHT, OUTER_BASE_OPACITY, POPUP_ARROW_HEIGHT, SUCCESS_SETTLE_TOTAL, TOP_HEIGHT,
+    DesktopWindowTarget, DropShadow, FeedbackState, HistoryMutationEvent,
+    HistoryMutationTransition, InsetClip, ResultOverlayMotionAnimation, ScalarKeyFrameAnimation,
+    ShapeVisual, SpriteVisual, StatusTextSnapshot, TaggingMode, Theme, UiLevels,
+    Vector2KeyFrameAnimation, Vector3KeyFrameAnimation, AUTO_SHADOW_DISPLAY_BOUNDS,
+    BUTTON_CLEAR_DIAMETER, BUTTON_SIZE, BUTTON_TOP, BUTTON_X, CONTENT_WIDTH,
+    EMPTY_HISTORY_ROW_TOPS, HISTORY_HEIGHT, HISTORY_INSERT_TRANSITION, INNER_MASK_BOUNDS,
+    MAIN_WINDOW_HEIGHT, OUTER_BASE_OPACITY, POPUP_ARROW_HEIGHT, SETTINGS_ICON_PIXELS,
+    SUCCESS_SETTLE_TOTAL, TOP_HEIGHT, WHITE_CLOSE_ICON_PIXELS,
 };
 use no_match_motion::{
     create_no_match_opacity_sequence, create_no_match_position_animation,
@@ -34,14 +39,23 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::{
-            Direct2D::{ID2D1Factory, ID2D1Geometry},
+            Direct2D::{Common::D2D_SIZE_U, ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry},
             DirectWrite::IDWriteFactory,
         },
         System::WinRT::Composition::ICompositorDesktopInterop,
     },
-    UI::Color,
+    UI::{
+        Color,
+        Composition::{
+            CompositionColorGradientStop, CompositionColorSpace, CompositionGradientExtendMode,
+            CompositionLinearGradientBrush, CompositionMappingMode, CompositionRectangleGeometry,
+            CompositionRoundedRectangleGeometry,
+        },
+    },
 };
 use windows_numerics::{Vector2, Vector3};
+
+const IDLE_PULSE_MAX_SCALE: f32 = 1.06;
 
 #[derive(Debug)]
 struct CompositionRing {
@@ -72,14 +86,38 @@ pub(super) struct CompositionScene {
     pub(super) compositor: Compositor,
     _target: DesktopWindowTarget,
     pub(super) root: ContainerVisual,
+    clipped_root: ContainerVisual,
     _popup_clip: CompositionGeometricClip,
     popup_clip_key: (ArrowEdge, u32),
     tagging_clip: InsetClip,
     tagging_clip_bottom: f32,
     pub(super) history_overlay: CompositionHistoryOverlay,
     pub(super) history_scroll_overlay: CompositionHistoryScrollOverlay,
+    pub(super) history_rows: CompositionHistoryRows,
+    pub(super) history_text_overlay: CompositionHistoryTextOverlay,
     pub(super) result_overlay: CompositionResultOverlay,
+    feedback: CompositionFeedback,
+    background_visual: SpriteVisual,
+    background_brush: CompositionColorBrush,
+    header_visual: SpriteVisual,
+    header_gradient_brush: CompositionLinearGradientBrush,
+    header_gradient_stops: [CompositionColorGradientStop; 2],
+    header_clip: Option<CompositionGeometricClip>,
+    header_clip_key: Option<(ArrowEdge, u32)>,
+    header_gradient_colors: Option<[(u8, u8, u8); 2]>,
+    header_gradient_bounds: Option<(u32, u32)>,
+    header_visible: bool,
+    skeleton_visual: ShapeVisual,
+    skeleton_brush: CompositionColorBrush,
+    _skeleton_clip: InsetClip,
+    skeleton_visible: bool,
+    skeleton_fade_started_at: Option<Instant>,
+    frame: Option<CompositionFrame>,
+    frame_size: D2D_SIZE_U,
+    frame_visible: bool,
     status_text: CompositionStatusText,
+    settings_icon: CompositionImage,
+    cancel_icon: CompositionImage,
     auto_shadow_root: ContainerVisual,
     auto_shadow_mask: CompositionGeometricClip,
     auto_shadow_brush: CompositionColorBrush,
@@ -139,11 +177,30 @@ pub(super) struct AnimationSnapshot {
 }
 
 impl CompositionScene {
+    pub(super) fn create_rendering_context(&self) -> windows::core::Result<ID2D1DeviceContext> {
+        self.result_overlay.create_rendering_context()
+    }
+
+    /// # Safety
+    /// Must run on this scene's creating UI STA; the returned session must be
+    /// ended before another surface on its graphics device begins drawing.
+    pub(super) unsafe fn begin_frame_draw(&self) -> windows::core::Result<CompositionFrameDrawing> {
+        let frame = self.frame.as_ref().ok_or_else(|| {
+            Error::new(
+                windows::core::HRESULT(0x80004005u32 as i32),
+                "The Composition fallback frame has not been created",
+            )
+        })?;
+        // SAFETY: `frame` belongs to this scene and is used on its creating STA.
+        unsafe { frame.begin_draw() }
+    }
+
     // Parameters mirror the existing native graphics context and popup
     // lifecycle; grouping them would obscure resource ownership.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         hwnd: HWND,
+        frame_size: D2D_SIZE_U,
         d2d_factory: &ID2D1Factory,
         write_factory: &IDWriteFactory,
         compositor: &Compositor,
@@ -165,6 +222,12 @@ impl CompositionScene {
         // sibling so it can cover the Composition button and travel over rows.
         // Inherit soft edges through both groups after monitor-DPI scaling.
         root.SetBorderMode(CompositionBorderMode::Soft)?;
+        let clipped_root = compositor.CreateContainerVisual()?;
+        clipped_root.SetSize(Vector2 {
+            X: CONTENT_WIDTH as f32,
+            Y: MAIN_WINDOW_HEIGHT as f32,
+        })?;
+        clipped_root.SetBorderMode(CompositionBorderMode::Soft)?;
         let tagging_root = compositor.CreateContainerVisual()?;
         tagging_root.SetSize(Vector2 {
             X: CONTENT_WIDTH as f32,
@@ -183,13 +246,105 @@ impl CompositionScene {
         } else {
             0.0
         };
-        root.SetOffset(composition_button_pixel_snap_offset(dpi, body_top))?;
+        let root_offset = composition_button_pixel_snap_offset(dpi, body_top);
+        root.SetOffset(root_offset)?;
         let arrow_center = popup_outline_center(arrow_center);
         let popup_outline =
             unsafe { create_popup_outline_geometry(d2d_factory, arrow_edge, arrow_center)? };
         let popup_clip =
             unsafe { create_composition_clip_from_d2d_geometry(compositor, &popup_outline)? };
-        root.SetClip(&popup_clip)?;
+        clipped_root.SetClip(&popup_clip)?;
+        let background_visual = compositor.CreateSpriteVisual()?;
+        background_visual.SetSize(Vector2 {
+            X: CONTENT_WIDTH as f32,
+            Y: MAIN_WINDOW_HEIGHT as f32,
+        })?;
+        background_visual.SetOffset(Vector3 {
+            X: -root_offset.X,
+            Y: -root_offset.Y,
+            Z: 0.0,
+        })?;
+        background_visual.SetBorderMode(CompositionBorderMode::Soft)?;
+        background_visual.SetClip(&popup_clip)?;
+        let (background_red, background_green, background_blue) = popup_base_color(theme);
+        let background_brush = compositor.CreateColorBrushWithColor(composition_color(
+            255,
+            background_red,
+            background_green,
+            background_blue,
+        ))?;
+        background_visual.SetBrush(&background_brush)?;
+        let header_gradient_brush = compositor.CreateLinearGradientBrush()?;
+        header_gradient_brush.SetMappingMode(CompositionMappingMode::Relative)?;
+        header_gradient_brush.SetInterpolationSpace(CompositionColorSpace::Rgb)?;
+        header_gradient_brush.SetExtendMode(CompositionGradientExtendMode::Clamp)?;
+        let header_gradient_stops = [
+            compositor
+                .CreateColorGradientStopWithOffsetAndColor(0.0, composition_color(255, 0, 0, 0))?,
+            compositor.CreateColorGradientStopWithOffsetAndColor(
+                1.0,
+                composition_color(255, 55, 66, 73),
+            )?,
+        ];
+        let color_stops = header_gradient_brush.ColorStops()?;
+        color_stops.Append(&header_gradient_stops[0])?;
+        color_stops.Append(&header_gradient_stops[1])?;
+        let header_visual = compositor.CreateSpriteVisual()?;
+        header_visual.SetSize(Vector2 {
+            X: CONTENT_WIDTH as f32,
+            Y: MAIN_WINDOW_HEIGHT as f32,
+        })?;
+        header_visual.SetOffset(Vector3 {
+            X: -root_offset.X,
+            Y: -root_offset.Y,
+            Z: 0.0,
+        })?;
+        header_visual.SetBorderMode(CompositionBorderMode::Soft)?;
+        header_visual.SetOpacity(0.0)?;
+        header_visual.SetBrush(&header_gradient_brush)?;
+        let skeleton_visual = compositor.CreateShapeVisual()?;
+        skeleton_visual.SetSize(Vector2 {
+            X: CONTENT_WIDTH as f32,
+            Y: HISTORY_HEIGHT as f32,
+        })?;
+        skeleton_visual.SetOffset(Vector3 {
+            X: -root_offset.X,
+            Y: body_top + TOP_HEIGHT as f32 - root_offset.Y,
+            Z: 0.0,
+        })?;
+        skeleton_visual.SetBorderMode(CompositionBorderMode::Soft)?;
+        skeleton_visual.SetOpacity(0.0)?;
+        let skeleton_clip = compositor.CreateInsetClipWithInsets(0.0, 0.0, 0.0, 0.0)?;
+        skeleton_visual.SetClip(&skeleton_clip)?;
+        let skeleton_brush = compositor.CreateColorBrushWithColor(skeleton_color(theme))?;
+        for row_top in EMPTY_HISTORY_ROW_TOPS {
+            let artwork: CompositionRoundedRectangleGeometry =
+                compositor.CreateRoundedRectangleGeometry()?;
+            artwork.SetSize(Vector2 { X: 65.0, Y: 65.0 })?;
+            artwork.SetCornerRadius(Vector2 { X: 4.0, Y: 4.0 })?;
+            artwork.SetOffset(Vector2 {
+                X: 10.0,
+                Y: row_top + 13.0,
+            })?;
+            let artwork_shape = compositor.CreateSpriteShapeWithGeometry(&artwork)?;
+            artwork_shape.SetFillBrush(&skeleton_brush)?;
+            skeleton_visual.Shapes()?.Append(&artwork_shape)?;
+
+            for (width, top, height) in [(172.0, 25.0, 11.0), (139.0, 45.0, 9.0)] {
+                let bar: CompositionRectangleGeometry = compositor.CreateRectangleGeometry()?;
+                bar.SetSize(Vector2 {
+                    X: width,
+                    Y: height,
+                })?;
+                bar.SetOffset(Vector2 {
+                    X: 85.0,
+                    Y: row_top + top,
+                })?;
+                let bar_shape = compositor.CreateSpriteShapeWithGeometry(&bar)?;
+                bar_shape.SetFillBrush(&skeleton_brush)?;
+                skeleton_visual.Shapes()?.Append(&bar_shape)?;
+            }
+        }
         let popup_clip_key = (arrow_edge, arrow_center.to_bits());
         let clip_bottom = MAIN_WINDOW_HEIGHT as f32 - (body_top + TOP_HEIGHT as f32);
         let clip = compositor.CreateInsetClipWithInsets(0.0, 0.0, 0.0, clip_bottom.max(0.0))?;
@@ -725,7 +880,8 @@ impl CompositionScene {
             }
         }
 
-        let result_overlay = unsafe { CompositionResultOverlay::new(compositor, dpi, body_top)? };
+        let result_overlay =
+            unsafe { CompositionResultOverlay::new(compositor, d2d_factory, dpi, body_top)? };
         let history_overlay = unsafe {
             CompositionHistoryOverlay::new(
                 compositor,
@@ -736,6 +892,9 @@ impl CompositionScene {
         };
         let history_scroll_overlay =
             CompositionHistoryScrollOverlay::new(compositor, dpi, body_top)?;
+        let history_rows = CompositionHistoryRows::new(compositor, theme, dpi, body_top)?;
+        let history_text_overlay =
+            CompositionHistoryTextOverlay::new(compositor, history_rows.content())?;
         let status_text = unsafe {
             CompositionStatusText::new(
                 compositor,
@@ -745,24 +904,80 @@ impl CompositionScene {
                 body_top,
             )?
         };
+        let feedback = unsafe {
+            CompositionFeedback::new(
+                compositor,
+                &result_overlay._graphics_device,
+                write_factory,
+                theme,
+                dpi,
+            )?
+        };
+        let settings_icon = unsafe {
+            CompositionImage::new(
+                compositor,
+                &result_overlay._graphics_device,
+                SETTINGS_ICON_PIXELS,
+                32,
+                32,
+                16.0,
+                16.0,
+            )?
+        };
+        let cancel_icon = unsafe {
+            CompositionImage::new(
+                compositor,
+                &result_overlay._graphics_device,
+                WHITE_CLOSE_ICON_PIXELS,
+                24,
+                24,
+                12.0,
+                12.0,
+            )?
+        };
         tagging_root.Children()?.InsertAtTop(&status_text.root)?;
+        tagging_root
+            .Children()?
+            .InsertAtTop(settings_icon.visual())?;
+        tagging_root.Children()?.InsertAtTop(cancel_icon.visual())?;
+        position_header_controls(&settings_icon, &cancel_icon, arrow_edge, body_top, dpi)?;
         let root_children = root.Children()?;
+        // The popup fill is a native Composition color visual. The content
+        // surface remains transparent wherever it does not draw pixels, while
+        // Composition owns the rounded outer contour and presentation.
+        root_children.InsertAtTop(&background_visual)?;
+        root_children.InsertAtTop(&header_visual)?;
+        root_children.InsertAtTop(&clipped_root)?;
+        let clipped_children = clipped_root.Children()?;
+        // The full-frame raster fallback is created lazily only if a native
+        // Composition layer fails. Normal display stays on the individual
+        // retained visuals below and avoids allocating a second full-window
+        // surface.
+        clipped_children.InsertAtTop(&skeleton_visual)?;
         for layer in composition_scene_layer_order() {
             match layer {
-                CompositionSceneLayer::Tagging => root_children.InsertAtTop(&tagging_root)?,
+                CompositionSceneLayer::Tagging => clipped_children.InsertAtTop(&tagging_root)?,
                 CompositionSceneLayer::HistoryScrollOverlay => {
-                    root_children.InsertAtTop(history_scroll_overlay.viewport())?
+                    clipped_children.InsertAtTop(history_scroll_overlay.viewport())?
+                }
+                CompositionSceneLayer::HistoryRows => {
+                    clipped_children.InsertAtTop(history_rows.viewport())?
                 }
                 CompositionSceneLayer::HistoryOverlay => {
-                    root_children.InsertAtTop(&history_overlay.viewport)?
+                    clipped_children.InsertAtTop(&history_overlay.viewport)?
                 }
                 CompositionSceneLayer::ResultOverlay => {
-                    root_children.InsertAtTop(&result_overlay.viewport)?
+                    clipped_children.InsertAtTop(&result_overlay.viewport)?
                 }
             }
         }
+        clipped_children.InsertAtTop(feedback.visual())?;
 
         let idle_animation = compositor.CreateVector3KeyFrameAnimation()?;
+        // The Drive reference binary's SHUTaggingLayer.startIdleAnimation
+        // scales the Shazam button 1.0 → 1.05999994 over one second, then
+        // autoreverses forever. A two-second keyframe loop preserves that
+        // native timing on Composition's display-synchronized clock.
         idle_animation.SetDuration(TimeSpan {
             Duration: 20_000_000,
         })?;
@@ -778,8 +993,8 @@ impl CompositionScene {
         idle_animation.InsertKeyFrameWithEasingFunction(
             0.5,
             Vector3 {
-                X: 1.06,
-                Y: 1.06,
+                X: IDLE_PULSE_MAX_SCALE,
+                Y: IDLE_PULSE_MAX_SCALE,
                 Z: 1.0,
             },
             &easing,
@@ -830,14 +1045,38 @@ impl CompositionScene {
             compositor: compositor.clone(),
             _target: target,
             root,
+            clipped_root,
             _popup_clip: popup_clip,
             popup_clip_key,
             tagging_clip: clip,
             tagging_clip_bottom: clip_bottom.max(0.0),
             history_overlay,
             history_scroll_overlay,
+            history_rows,
+            history_text_overlay,
             result_overlay,
+            feedback,
+            background_visual,
+            background_brush,
+            header_visual,
+            header_gradient_brush,
+            header_gradient_stops,
+            header_clip: None,
+            header_clip_key: None,
+            header_gradient_colors: None,
+            header_gradient_bounds: None,
+            header_visible: false,
+            skeleton_visual,
+            skeleton_brush,
+            _skeleton_clip: skeleton_clip,
+            skeleton_visible: false,
+            skeleton_fade_started_at: None,
+            frame: None,
+            frame_size,
+            frame_visible: false,
             status_text,
+            settings_icon,
+            cancel_icon,
             auto_shadow_root,
             auto_shadow_mask,
             auto_shadow_brush,
@@ -893,10 +1132,61 @@ impl CompositionScene {
         // SAFETY: This scene's compositor and the supplied geometry are used
         // only on the UI STA where the scene was created.
         let clip = unsafe { create_composition_clip_from_d2d_geometry(&self.compositor, outline)? };
-        self.root.SetClip(&clip)?;
+        self.clipped_root.SetClip(&clip)?;
+        self.background_visual.SetClip(&clip)?;
         self._popup_clip = clip;
         self.popup_clip_key = key;
         Ok(())
+    }
+
+    /// # Safety
+    /// Must run on this scene's creating UI STA. `geometry` must remain valid
+    /// for the synchronous conversion into a Composition clip.
+    pub(super) unsafe fn update_header_fill(
+        &mut self,
+        geometry: &ID2D1Geometry,
+        clip_key: (ArrowEdge, u32),
+        colors: [(u8, u8, u8); 2],
+        body_top: f32,
+    ) -> windows::core::Result<()> {
+        let result = (|| -> windows::core::Result<()> {
+            if self.header_clip_key != Some(clip_key) {
+                // SAFETY: The geometry and compositor are used on the scene's
+                // owning STA for this synchronous clip creation.
+                let clip = unsafe {
+                    create_composition_clip_from_d2d_geometry(&self.compositor, geometry)?
+                };
+                self.header_visual.SetClip(&clip)?;
+                self.header_clip = Some(clip);
+                self.header_clip_key = Some(clip_key);
+            }
+            if self.header_gradient_colors != Some(colors) {
+                for (stop, (red, green, blue)) in self.header_gradient_stops.iter().zip(colors) {
+                    stop.SetColor(composition_color(255, red, green, blue))?;
+                }
+                self.header_gradient_colors = Some(colors);
+            }
+            let start_y = body_top / MAIN_WINDOW_HEIGHT as f32;
+            let end_y = (body_top + TOP_HEIGHT as f32) / MAIN_WINDOW_HEIGHT as f32;
+            let bounds = (start_y.to_bits(), end_y.to_bits());
+            if self.header_gradient_bounds != Some(bounds) {
+                self.header_gradient_brush
+                    .SetStartPoint(Vector2 { X: 0.5, Y: start_y })?;
+                self.header_gradient_brush
+                    .SetEndPoint(Vector2 { X: 0.5, Y: end_y })?;
+                self.header_gradient_bounds = Some(bounds);
+            }
+            if !self.header_visible {
+                self.header_visual.SetOpacity(1.0)?;
+                self.header_visible = true;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.header_visual.SetOpacity(0.0);
+            self.header_visible = false;
+        }
+        result
     }
 
     pub(super) fn set_dpi(&mut self, dpi: u32) -> windows::core::Result<()> {
@@ -911,8 +1201,12 @@ impl CompositionScene {
             Y: scale,
             Z: 1.0,
         })?;
-        self.root
-            .SetOffset(composition_button_pixel_snap_offset(dpi, self.body_top))?;
+        let root_offset = composition_button_pixel_snap_offset(dpi, self.body_top);
+        self.root.SetOffset(root_offset)?;
+        if let Some(frame) = self.frame.as_ref() {
+            frame.set_root_offset(root_offset)?;
+        }
+        self.set_background_root_offset(root_offset)?;
         unsafe {
             self.result_overlay.resize(dpi)?;
             self.result_overlay.set_viewport(dpi, self.body_top)?;
@@ -921,8 +1215,60 @@ impl CompositionScene {
             self.history_scroll_overlay
                 .set_viewport(dpi, self.body_top)?;
             self.history_scroll_overlay.hide()?;
+            self.history_rows.set_viewport(dpi, self.body_top)?;
             self.status_text.resize(dpi)
         }
+    }
+
+    /// # Safety
+    /// Called by the owning renderer on the UI STA after its client size is
+    /// known; this resizes the frame's Composition surface to physical pixels.
+    pub(super) unsafe fn resize_frame(&mut self, size: D2D_SIZE_U) -> windows::core::Result<()> {
+        self.frame_size = D2D_SIZE_U {
+            width: size.width.max(1),
+            height: size.height.max(1),
+        };
+        if let Some(frame) = self.frame.as_mut() {
+            // SAFETY: CompositionFrame belongs to this scene's creating UI STA.
+            unsafe { frame.resize(self.frame_size.width, self.frame_size.height, self.dpi) }?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_base_frame_visible(&mut self, visible: bool) -> windows::core::Result<()> {
+        if visible && self.frame.is_none() {
+            let frame = CompositionFrame::new(
+                &self.compositor,
+                &self.result_overlay._graphics_device,
+                self.frame_size.width,
+                self.frame_size.height,
+                self.dpi,
+            )?;
+            let root_offset = composition_button_pixel_snap_offset(self.dpi, self.body_top);
+            frame.set_root_offset(root_offset)?;
+            frame.visual.SetOpacity(0.0)?;
+            self.clipped_root
+                .Children()?
+                .InsertAtBottom(&frame.visual)?;
+            self.frame = Some(frame);
+        }
+        if self.frame_visible != visible {
+            if let Some(frame) = self.frame.as_ref() {
+                frame.visual.SetOpacity(if visible { 1.0 } else { 0.0 })?;
+            }
+            self.frame_visible = visible;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn base_frame_visible(&self) -> bool {
+        self.frame_visible
+    }
+
+    #[cfg(test)]
+    pub(super) fn base_frame_created(&self) -> bool {
+        self.frame.is_some()
     }
 
     // Explicit source/capture/motion parameters keep the GPU overlay
@@ -938,6 +1284,7 @@ impl CompositionScene {
         panel_top: Option<f32>,
         body_top: f32,
         dpi: u32,
+        edge: ArrowEdge,
         motion: Option<&ResultOverlayMotionAnimation>,
         motion_changed: bool,
     ) -> windows::core::Result<()> {
@@ -961,6 +1308,7 @@ impl CompositionScene {
             // the creating UI STA, matching the scene's threading contract.
             unsafe { self.result_overlay.resize(dpi)? };
         }
+        self.result_overlay.set_close_icon_position(edge)?;
         match (card_pixels, panel_top, motion) {
             (_, None, _) | (None, Some(_), _) => self.result_overlay.hide(),
             // A content refresh hides the group while its surface is updated.
@@ -983,7 +1331,7 @@ impl CompositionScene {
         panel_top: Option<f32>,
         body_top: f32,
     ) -> windows::core::Result<()> {
-        // The D2D fallback card is below the Composition tree. Keep the
+        // The base-frame fallback card is below the Composition tree. Keep the
         // controls above its moving top edge visible and clip the rest, so
         // the button and gear reappear progressively as the card exits.
         let header_bottom = body_top + TOP_HEIGHT as f32;
@@ -997,6 +1345,26 @@ impl CompositionScene {
             self.tagging_clip_bottom = clip_bottom;
         }
         Ok(())
+    }
+
+    pub(super) fn hide_status_text(&mut self) -> windows::core::Result<()> {
+        self.status_text.hide()
+    }
+
+    pub(super) unsafe fn update_feedback(
+        &mut self,
+        write_factory: &IDWriteFactory,
+        state: FeedbackState<'_>,
+        theme: Theme,
+        body_top: f32,
+        dpi: u32,
+    ) -> windows::core::Result<()> {
+        // SAFETY: The scene is created and updated on the owning UI STA; the
+        // feedback surface and DirectWrite factory share that apartment.
+        unsafe {
+            self.feedback
+                .update(write_factory, state, theme, body_top, dpi)
+        }
     }
 
     pub(super) fn update(&mut self, snapshot: AnimationSnapshot) -> windows::core::Result<()> {
@@ -1024,31 +1392,24 @@ impl CompositionScene {
         }
 
         if self.theme != snapshot.theme {
-            self.theme = snapshot.theme;
-            self.logo.set_theme(self.theme)?;
-            for brush in &self.ring_brushes {
-                brush.SetColor(composition_tagging_color(self.theme))?;
-            }
-            self.auto_shadow_brush
-                .SetColor(composition_auto_shadow_color(self.theme))?;
-            self.auto_shadow
-                .SetColor(composition_color(255, 36, 36, 36))?;
-            self.button_fill
-                .SetColor(composition_color(77, 255, 255, 255))?;
+            self.set_theme(snapshot.theme)?;
         }
 
         if self.body_top != snapshot.body_top {
             self.body_top = snapshot.body_top;
-            self.root.SetOffset(composition_button_pixel_snap_offset(
-                self.dpi,
-                self.body_top,
-            ))?;
+            let root_offset = composition_button_pixel_snap_offset(self.dpi, self.body_top);
+            self.root.SetOffset(root_offset)?;
+            if let Some(frame) = self.frame.as_ref() {
+                frame.set_root_offset(root_offset)?;
+            }
+            self.set_background_root_offset(root_offset)?;
             let bottom_inset = MAIN_WINDOW_HEIGHT as f32 - (snapshot.body_top + TOP_HEIGHT as f32);
             let bottom_inset = bottom_inset.max(0.0);
             self.tagging_clip.SetBottomInset(bottom_inset)?;
             self.tagging_clip_bottom = bottom_inset;
             self.result_overlay.set_viewport(self.dpi, self.body_top)?;
             self.history_overlay.set_viewport(self.dpi, self.body_top)?;
+            self.history_rows.set_viewport(self.dpi, self.body_top)?;
             let inner_bounds = INNER_MASK_BOUNDS;
             let auto_shadow_bounds = AUTO_SHADOW_DISPLAY_BOUNDS;
             let outer_bounds = ui_model::OUTER_DIAMETERS[0] as f32;
@@ -1306,11 +1667,16 @@ impl CompositionScene {
             })?;
             self.inner_inverse_clip
                 .SetScale(Vector2 { X: 1.0, Y: 1.0 })?;
-            self.button.SetScale(Vector3 {
-                X: 1.0,
-                Y: 1.0,
-                Z: 1.0,
-            })?;
+            // Keep the compositor-owned idle loop attached to Scale. Writing
+            // its base value on every unrelated scene update stops the pulse
+            // after its first cycle on some Composition runtimes.
+            if !self.idle_active || !snapshot.show_button {
+                self.button.SetScale(Vector3 {
+                    X: 1.0,
+                    Y: 1.0,
+                    Z: 1.0,
+                })?;
+            }
             self.outer_audio_root.SetOpacity(0.0)?;
             self.outer_audio_root.SetScale(Vector3 {
                 X: 1.0,
@@ -1369,6 +1735,11 @@ impl CompositionScene {
                 && self.idle_active
             {
                 self.button.StopAnimation(&HSTRING::from("Scale"))?;
+                self.button.SetScale(Vector3 {
+                    X: 1.0,
+                    Y: 1.0,
+                    Z: 1.0,
+                })?;
                 self.idle_active = false;
                 self.idle_started_at = None;
             }
@@ -1395,6 +1766,123 @@ impl CompositionScene {
             )?;
         }
         Ok(())
+    }
+
+    fn set_background_root_offset(&self, root_offset: Vector3) -> windows::core::Result<()> {
+        // The parent root is pixel-snapped for the animated button. Cancel that
+        // translation on the full-window background so its edges stay aligned
+        // with the independently aligned raster content at fractional DPI.
+        let offset = Vector3 {
+            X: -root_offset.X,
+            Y: -root_offset.Y,
+            Z: 0.0,
+        };
+        self.background_visual.SetOffset(offset)?;
+        self.header_visual.SetOffset(offset)?;
+        self.skeleton_visual.SetOffset(Vector3 {
+            X: offset.X,
+            Y: self.body_top + TOP_HEIGHT as f32 - root_offset.Y,
+            Z: 0.0,
+        })
+    }
+
+    pub(super) fn set_theme(&mut self, theme: Theme) -> windows::core::Result<()> {
+        if self.theme == theme {
+            return Ok(());
+        }
+        self.theme = theme;
+        self.logo.set_theme(theme)?;
+        for brush in &self.ring_brushes {
+            brush.SetColor(composition_tagging_color(theme))?;
+        }
+        self.auto_shadow_brush
+            .SetColor(composition_auto_shadow_color(theme))?;
+        self.auto_shadow
+            .SetColor(composition_color(255, 36, 36, 36))?;
+        self.button_fill
+            .SetColor(composition_color(77, 255, 255, 255))?;
+        let (red, green, blue) = popup_base_color(theme);
+        self.background_brush
+            .SetColor(composition_color(255, red, green, blue))?;
+        self.skeleton_brush.SetColor(skeleton_color(theme))?;
+        Ok(())
+    }
+
+    pub(super) fn set_skeleton_visible(&mut self, visible: bool) -> windows::core::Result<()> {
+        if self.skeleton_visible == visible {
+            return Ok(());
+        }
+        self.skeleton_visual
+            .SetOpacity(if visible { 1.0 } else { 0.0 })?;
+        self.skeleton_visible = visible;
+        Ok(())
+    }
+
+    pub(super) fn update_skeleton_visibility(
+        &mut self,
+        visible: bool,
+        first_insert: Option<HistoryMutationTransition>,
+        now: Instant,
+    ) -> windows::core::Result<bool> {
+        let first_insert = first_insert.filter(|transition| {
+            matches!(
+                transition.event,
+                HistoryMutationEvent::Insert {
+                    index: 0,
+                    previous_count: 0,
+                }
+            ) && history_first_insert_progress(Some(*transition), now)
+                .is_some_and(|progress| progress < 1.0)
+        });
+
+        if let Some(transition) = first_insert {
+            if self.skeleton_fade_started_at != Some(transition.started_at) {
+                self.skeleton_visual
+                    .StopAnimation(&HSTRING::from("Opacity"))?;
+                let elapsed = now.saturating_duration_since(transition.started_at);
+                let remaining = HISTORY_INSERT_TRANSITION.saturating_sub(elapsed);
+                let opacity = history_first_insert_progress(Some(transition), now)
+                    .map(|progress| 1.0 - progress)
+                    .unwrap_or(0.0);
+                self.skeleton_visual.SetOpacity(opacity)?;
+                if !remaining.is_zero() {
+                    let animation = self.compositor.CreateScalarKeyFrameAnimation()?;
+                    animation.SetDuration(TimeSpan {
+                        Duration: (remaining.as_nanos() / 100).min(i64::MAX as u128) as i64,
+                    })?;
+                    animation.InsertKeyFrame(0.0, opacity)?;
+                    animation.InsertKeyFrame(1.0, 0.0)?;
+                    self.skeleton_visual
+                        .StartAnimation(&HSTRING::from("Opacity"), &animation)?;
+                }
+                self.skeleton_fade_started_at = Some(transition.started_at);
+                self.skeleton_visible = true;
+            }
+            return Ok(true);
+        }
+
+        if self.skeleton_fade_started_at.is_some() {
+            self.skeleton_visual
+                .StopAnimation(&HSTRING::from("Opacity"))?;
+            self.skeleton_fade_started_at = None;
+            // Apply the stable opacity after cancelling a mid-transition fade.
+            self.skeleton_visible = false;
+        }
+        self.set_skeleton_visible(visible)?;
+        Ok(visible)
+    }
+
+    pub(super) fn update_header_controls(
+        &mut self,
+        settings_visible: bool,
+        cancel_visible: bool,
+        edge: ArrowEdge,
+        body_top: f32,
+        dpi: u32,
+    ) -> windows::core::Result<()> {
+        position_header_controls(&self.settings_icon, &self.cancel_icon, edge, body_top, dpi)?;
+        self.settings_icon.set_visible(settings_visible)?;
+        self.cancel_icon.set_visible(cancel_visible)
     }
 
     fn start_success_settle(
@@ -1738,6 +2226,25 @@ impl CompositionScene {
     }
 }
 
+fn position_header_controls(
+    settings_icon: &CompositionImage,
+    cancel_icon: &CompositionImage,
+    edge: ArrowEdge,
+    body_top: f32,
+    dpi: u32,
+) -> windows::core::Result<()> {
+    let layout = native_icon_layout(body_top, edge);
+    let root_snap = composition_button_pixel_snap_offset(dpi, body_top);
+    settings_icon.set_position(
+        layout.settings_visual[0] - root_snap.X,
+        layout.settings_visual[1] - root_snap.Y,
+    )?;
+    cancel_icon.set_position(
+        layout.cancel_visual[0] - root_snap.X,
+        layout.cancel_visual[1] - root_snap.Y,
+    )
+}
+
 fn make_inner_ring_animations(
     compositor: &Compositor,
     circle_index: usize,
@@ -1874,5 +2381,12 @@ fn composition_tagging_color(theme: Theme) -> Color {
     match theme {
         Theme::Light => composition_color(255, 255, 255, 255),
         Theme::Dark => composition_color(255, 148, 148, 148),
+    }
+}
+
+fn skeleton_color(theme: Theme) -> Color {
+    match theme {
+        Theme::Light => composition_color(191, 230, 234, 237),
+        Theme::Dark => composition_color(204, 55, 66, 73),
     }
 }

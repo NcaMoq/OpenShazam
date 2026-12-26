@@ -42,7 +42,43 @@ pub(super) fn visible_history_row_hit(
     visible_top < visible_bottom && visible_top <= y && y < visible_bottom
 }
 
+pub(super) fn settings_button_hit(
+    phase: &MainPhase,
+    settings_hit: [f32; 4],
+    x: f32,
+    y: f32,
+    body_top: f32,
+    now: Instant,
+) -> Option<MainHit> {
+    let available = match phase {
+        MainPhase::Ready | MainPhase::Error { .. } => true,
+        // The gear remains visible above a matched result card. Give it input
+        // priority over the card's broad link target, which otherwise consumes
+        // clicks in this same top-right area.
+        MainPhase::Matched {
+            stage: ResultCardStage::Entering { .. } | ResultCardStage::Holding { .. },
+            ..
+        } => true,
+        MainPhase::Matched {
+            stage: ResultCardStage::Exiting { .. },
+            ..
+        } => {
+            let panel_top = result_panel_top_at(phase, body_top, now).unwrap_or(body_top);
+            let panel_bottom = panel_top + TOP_HEIGHT as f32;
+            settings_hit[1] >= panel_bottom || settings_hit[3] <= panel_top
+        }
+        _ => false,
+    };
+    (available && point_in_rect(x, y, settings_hit)).then_some(MainHit::Settings)
+}
+
 pub(super) fn main_hit_test(app: &AppState, x: f32, y: f32, body_top: f32) -> MainHit {
+    let icons = native_icon_layout(body_top, app.arrow_edge);
+    let now = Instant::now();
+    if let Some(hit) = settings_button_hit(&app.phase, icons.settings_hit, x, y, body_top, now) {
+        return hit;
+    }
+
     let result_accepts_input = result_header_hit_test_contains(y, body_top)
         && match &app.phase {
             MainPhase::Matched { stage, .. } => !matches!(stage, ResultCardStage::Exiting { .. }),
@@ -90,7 +126,6 @@ pub(super) fn main_hit_test(app: &AppState, x: f32, y: f32, body_top: f32) -> Ma
         return MainHit::Other;
     }
     let history_top = body_top + TOP_HEIGHT as f32;
-    let now = Instant::now();
     for (index, track) in app.history.iter().enumerate() {
         if resolve_track_page_url(track, &app.ui_configs).is_none() {
             continue;
@@ -109,18 +144,12 @@ pub(super) fn main_hit_test(app: &AppState, x: f32, y: f32, body_top: f32) -> Ma
             return MainHit::OpenTrack(track.display_id);
         }
     }
-    let icons = native_icon_layout(body_top, app.arrow_edge);
     if matches!(
         app.phase,
         MainPhase::Listening { .. } | MainPhase::Starting { .. }
     ) && point_in_rect(x, y, icons.cancel_hit)
     {
         return MainHit::Cancel;
-    }
-    if point_in_rect(x, y, icons.settings_hit)
-        && matches!(app.phase, MainPhase::Ready | MainPhase::Error { .. })
-    {
-        return MainHit::Settings;
     }
     let button_x = BUTTON_X as f32..=(BUTTON_X + BUTTON_SIZE) as f32;
     let button_y = body_top + BUTTON_TOP as f32..=body_top + (BUTTON_TOP + BUTTON_SIZE) as f32;

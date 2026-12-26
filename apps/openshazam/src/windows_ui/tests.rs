@@ -15,15 +15,15 @@ use super::{
     finish_active_artwork_request, gradient_origin_transform, header_fill_scope,
     history_artwork_frame, history_composition_offset, history_first_insert_progress,
     history_row_top, history_text_rects, history_title_color,
-    history_transition_requires_d2d_frame, inverse_circle_clip_radii, is_offline_failure,
-    is_tray_activation_event, layered_surface_pixel_len, native_icon_layout, no_match_icon_rect,
-    page_url_for_display_id, phase_animation_state, phase_needs_frame_at, phase_needs_timeout,
-    point_in_rect, popup_base_color, resolve_page_link, resolve_page_link_checked,
+    history_transition_requires_d2d_frame, inverse_circle_clip_radii, is_tray_activation_event,
+    native_icon_layout, no_match_icon_rect, page_url_for_display_id, phase_animation_state,
+    phase_needs_frame_at, phase_needs_timeout, point_in_rect, popup_base_color,
+    popup_history_tracks, resolve_page_link, resolve_page_link_checked,
     resolve_page_link_for_generation, result_artwork_rect, result_card_link_hit,
     result_details_rects, result_gradient_colors, result_header_hit_test_contains,
     result_header_visible_height, result_overlay_child_offset, result_overlay_failure_matches,
     result_overlay_intersects_header, result_panel_draw_top, result_panel_top_at,
-    should_defer_hide_for_tray_activation, should_hide_popup_on_deactivation,
+    settings_button_hit, should_defer_hide_for_tray_activation, should_hide_popup_on_deactivation,
     should_replace_cached_artwork, should_start_startup_logo, status_text_snapshot,
     theme_from_foreground_rgb, tray_menu_action, ui_icon_row_stride, ui_model, valid_page_template,
     visible_history_row_hit, ArrowEdge, ArtworkPixels, ArtworkRequest, ArtworkRequestIdentity,
@@ -48,6 +48,28 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::time::SystemTime;
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+#[test]
+fn renderer_recovery_recognizes_device_loss_hresult_codes_only() {
+    use windows::core::HRESULT;
+
+    for code in [
+        0x8899_000Cu32,
+        0x887A_0005,
+        0x887A_0006,
+        0x887A_0007,
+        0x887A_0020,
+    ] {
+        assert!(super::renderer::is_device_lost_hresult(HRESULT(
+            code as i32
+        )));
+    }
+    for code in [0x8000_4005u32, 0x8007_0005, 0x887A_0001] {
+        assert!(!super::renderer::is_device_lost_hresult(HRESULT(
+            code as i32
+        )));
+    }
+}
 
 #[test]
 fn window_proc_rejects_missing_nonclient_creation_parameters() {
@@ -157,9 +179,9 @@ fn ui236_result_card_uses_candidate_a_and_residual_curve_without_restarting_time
             let resumed =
                 y_start + (1.0 - y_start) * super::sample_cubic_timing_curve(remaining, residual);
             assert!(
-                    (original - resumed).abs() < 1e-8,
-                    "curve restart drift at start={start} remaining={remaining}: {original} vs {resumed}"
-                );
+                (original - resumed).abs() < 1e-8,
+                "curve restart drift at start={start} remaining={remaining}: {original} vs {resumed}"
+            );
         }
     }
 
@@ -251,6 +273,28 @@ fn ui200_composition_status_snapshot_keeps_current_and_previous_text_identity() 
     assert_eq!(
         super::status_text_snapshot(&no_match, Some(auto)),
         super::StatusTextSnapshot::default()
+    );
+
+    let auto_starting = MainPhase::Starting {
+        mode: CaptureMode::Auto,
+        entered_at: start,
+    };
+    assert_eq!(
+        super::status_text_snapshot(&auto_starting, Some(auto)),
+        super::StatusTextSnapshot {
+            current: Some(super::StatusTextLabel::AutoStarting),
+            previous: None,
+            transition_started_at: None,
+        }
+    );
+
+    let cancelling = MainPhase::Cancelling {
+        mode: CaptureMode::Manual,
+        entered_at: start,
+    };
+    assert_eq!(
+        super::status_text_snapshot(&cancelling, Some(auto)).current,
+        Some(super::StatusTextLabel::Cancelling)
     );
 }
 
@@ -428,12 +472,12 @@ fn ui_icon_bitmaps_require_an_exact_bgra_buffer_for_the_declared_dimensions() {
 }
 
 #[test]
-fn layered_surface_byte_length_is_checked_before_creating_a_dib() {
-    assert_eq!(layered_surface_pixel_len(1, 1), Some(4));
-    assert_eq!(layered_surface_pixel_len(380, 620), Some(380 * 620 * 4));
-    assert_eq!(layered_surface_pixel_len(0, 1), None);
-    assert_eq!(layered_surface_pixel_len(1, 0), None);
-    assert_eq!(layered_surface_pixel_len(i32::MAX as u32, 1), None);
+fn composition_surface_byte_layout_is_checked_before_allocation() {
+    assert_eq!(bgra_buffer_layout(1, 1), Some((4, 4)));
+    assert_eq!(bgra_buffer_layout(380, 620), Some((1520, 380 * 620 * 4)));
+    assert_eq!(bgra_buffer_layout(0, 1), None);
+    assert_eq!(bgra_buffer_layout(1, 0), None);
+    assert_eq!(bgra_buffer_layout(i32::MAX as u32, 1), None);
 }
 
 #[test]
@@ -448,52 +492,49 @@ fn notification_text_is_nul_terminated_without_splitting_surrogate_pairs() {
 }
 
 #[test]
-fn premultiplied_d2d_popup_union_keeps_antialiased_alpha_edges() {
+#[ignore = "requires a Windows Composition dispatcher and graphics device; run explicitly on Windows"]
+fn composition_surface_popup_union_keeps_antialiased_alpha_edges() {
     use super::*;
 
     unsafe {
-        let surface = LayeredSurface::new(32, 32).unwrap();
-        let factory: ID2D1Factory =
-            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
-        let properties = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
-            minLevel: Default::default(),
-        };
-        let target = factory.CreateDCRenderTarget(&properties).unwrap();
-        let area = RECT {
-            left: 0,
-            top: 0,
-            right: 32,
-            bottom: 32,
-        };
-        target.BindDC(surface.dc, &area).unwrap();
-        target.BeginDraw();
-        target.Clear(Some(&D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.0,
-        }));
-        let brush = target
-            .CreateSolidColorBrush(
-                &D2D1_COLOR_F {
+        super::CoInitializeEx(None, super::COINIT_APARTMENTTHREADED).unwrap();
+        let dispatcher = super::CreateDispatcherQueueController(super::DispatcherQueueOptions {
+            dwSize: std::mem::size_of::<super::DispatcherQueueOptions>() as u32,
+            threadType: super::DQTYPE_THREAD_CURRENT,
+            apartmentType: super::DQTAT_COM_STA,
+        })
+        .unwrap();
+        let result = (|| -> windows::core::Result<()> {
+            let compositor = super::Compositor::new()?;
+            let d2d_factory: super::ID2D1Factory =
+                super::D2D1CreateFactory(super::D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let overlay = super::CompositionResultOverlay::new(&compositor, &d2d_factory, 96, 0.0)?;
+            let reference = overlay.create_rendering_context()?;
+            let raster = super::CompositionRasterTarget::new(
+                &reference,
+                super::D2D_SIZE_U {
+                    width: 32,
+                    height: 32,
+                },
+                96,
+            )?;
+            let target: ID2D1RenderTarget = raster.context.cast()?;
+            // Build masks from the same factory supplied to the overlay,
+            // matching the renderer's long-lived geometries. A separate
+            // D2D factory/device here would reproduce D2DERR_WRONG_FACTORY.
+            let factory: ID2D1Factory = d2d_factory;
+            target.BeginDraw();
+            raster.clear();
+            let brush = target.CreateSolidColorBrush(
+                &windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
                     r: 1.0,
                     g: 1.0,
                     b: 1.0,
                     a: 1.0,
                 },
                 None,
-            )
-            .unwrap();
-        let rounded = factory
-            .CreateRoundedRectangleGeometry(
+            )?;
+            let rounded = factory.CreateRoundedRectangleGeometry(
                 &windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: 0.0,
@@ -504,65 +545,73 @@ fn premultiplied_d2d_popup_union_keeps_antialiased_alpha_edges() {
                     radiusX: 8.0,
                     radiusY: 8.0,
                 },
-            )
-            .unwrap();
-        let arrow = factory.CreatePathGeometry().unwrap();
-        let arrow_sink = arrow.Open().unwrap();
-        arrow_sink.BeginFigure(Vector2 { X: 12.0, Y: 6.0 }, D2D1_FIGURE_BEGIN_FILLED);
-        arrow_sink.AddLine(Vector2 { X: 16.0, Y: 0.0 });
-        arrow_sink.AddLine(Vector2 { X: 20.0, Y: 6.0 });
-        arrow_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        arrow_sink.Close().unwrap();
-        let popup = factory.CreatePathGeometry().unwrap();
-        let popup_sink = popup.Open().unwrap();
-        rounded
-            .CombineWithGeometry(&arrow, D2D1_COMBINE_MODE_UNION, None, 0.25, &popup_sink)
-            .unwrap();
-        popup_sink.Close().unwrap();
-        let layer = target.CreateLayer(None).unwrap();
-        let layer_parameters = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS {
-            contentBounds: D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: 32.0,
-                bottom: 32.0,
-            },
-            geometricMask: std::mem::ManuallyDrop::new(Some(popup.into())),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: windows_numerics::Matrix3x2 {
-                M11: 1.0,
-                M22: 1.0,
-                ..Default::default()
-            },
-            opacity: 1.0,
-            opacityBrush: std::mem::ManuallyDrop::new(None),
-            layerOptions: D2D1_LAYER_OPTIONS_NONE,
-        };
-        target.PushLayer(&layer_parameters, &layer);
-        target.FillRectangle(
-            &D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: 32.0,
-                bottom: 32.0,
-            },
-            &brush,
-        );
-        target.PopLayer();
-        target.EndDraw(None, None).unwrap();
+            )?;
+            let arrow = factory.CreatePathGeometry()?;
+            let arrow_sink = arrow.Open()?;
+            arrow_sink.BeginFigure(Vector2 { X: 12.0, Y: 6.0 }, D2D1_FIGURE_BEGIN_FILLED);
+            arrow_sink.AddLine(Vector2 { X: 16.0, Y: 0.0 });
+            arrow_sink.AddLine(Vector2 { X: 20.0, Y: 6.0 });
+            arrow_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            arrow_sink.Close()?;
+            let popup = factory.CreatePathGeometry()?;
+            let popup_sink = popup.Open()?;
+            rounded.CombineWithGeometry(
+                &arrow,
+                D2D1_COMBINE_MODE_UNION,
+                None,
+                0.25,
+                &popup_sink,
+            )?;
+            popup_sink.Close()?;
+            let layer = target.CreateLayer(None)?;
+            let layer_parameters = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS {
+                contentBounds: D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 32.0,
+                    bottom: 32.0,
+                },
+                geometricMask: std::mem::ManuallyDrop::new(Some(popup.into())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: windows_numerics::Matrix3x2 {
+                    M11: 1.0,
+                    M22: 1.0,
+                    ..Default::default()
+                },
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            target.PushLayer(&layer_parameters, &layer);
+            target.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 32.0,
+                    bottom: 32.0,
+                },
+                &brush,
+            );
+            target.PopLayer();
+            target.EndDraw(None, None)?;
 
-        let pixels = surface.pixel_bytes();
-        let alpha_values = (0..32usize * 32)
-            .map(|pixel| pixels[pixel * 4 + 3])
-            .collect::<Vec<_>>();
-        assert!(
-            alpha_values.contains(&0),
-            "transparent corner pixels are retained"
-        );
-        assert!(
-            alpha_values.iter().any(|alpha| (1..255).contains(alpha)),
-            "rounded contour retains fractional coverage for smooth composition"
-        );
+            let pixels = raster.read_pixels()?;
+            let alpha_values = (0..32usize * 32)
+                .map(|pixel| pixels[pixel * 4 + 3])
+                .collect::<Vec<_>>();
+            assert!(
+                alpha_values.contains(&0),
+                "transparent corner pixels are retained"
+            );
+            assert!(
+                alpha_values.iter().any(|alpha| (1..255).contains(alpha)),
+                "rounded contour retains fractional coverage for smooth composition"
+            );
+            Ok(())
+        })();
+        drop(dispatcher);
+        super::CoUninitialize();
+        result.unwrap();
     }
 }
 
@@ -709,6 +758,74 @@ fn native_icon_visual_frames_and_hit_targets_are_independent() {
     assert!(point_in_rect(353.0, 25.0, layout.result_close_hit));
     assert!(!point_in_rect(352.9, 25.0, layout.result_close_hit));
     assert!(!point_in_rect(349.0, 25.0, layout.result_close_hit));
+}
+
+#[test]
+fn settings_gear_keeps_priority_over_the_matched_result_card() {
+    let now = Instant::now();
+    let track = Track {
+        display_id: 1,
+        title: "Title".to_owned(),
+        artist: "Artist".to_owned(),
+        recognized_at: now,
+        recognized_at_utc: UNIX_EPOCH,
+        recognized_date_label: String::new(),
+        timestamp_source: HistoryTimestampSource::ControllerEvent,
+        artwork_url: None,
+        hq_artwork_url: None,
+        background_artwork_url: None,
+        track_key: None,
+        config_generation: None,
+        page_url: None,
+    };
+    let gear = native_icon_layout(0.0, ArrowEdge::Top).settings_hit;
+    let gear_center = (357.0, 33.0);
+    let matched = MainPhase::Matched {
+        track: track.clone(),
+        stage: ResultCardStage::Holding { started_at: now },
+    };
+    assert_eq!(
+        settings_button_hit(&matched, gear, gear_center.0, gear_center.1, 0.0, now),
+        Some(super::MainHit::Settings)
+    );
+
+    let exiting_under_gear = MainPhase::Matched {
+        track: track.clone(),
+        stage: ResultCardStage::Exiting {
+            started_at: now,
+            from_offset: 0.0,
+        },
+    };
+    assert_eq!(
+        settings_button_hit(
+            &exiting_under_gear,
+            gear,
+            gear_center.0,
+            gear_center.1,
+            0.0,
+            now,
+        ),
+        None
+    );
+
+    let exiting_clear_of_gear = MainPhase::Matched {
+        track,
+        stage: ResultCardStage::Exiting {
+            started_at: now,
+            from_offset: TOP_HEIGHT as f32,
+        },
+    };
+    assert_eq!(
+        settings_button_hit(
+            &exiting_clear_of_gear,
+            gear,
+            gear_center.0,
+            gear_center.1,
+            0.0,
+            now,
+        ),
+        Some(super::MainHit::Settings)
+    );
 }
 
 #[test]
@@ -942,6 +1059,32 @@ fn restoring_history_revalidates_saved_shazam_page_urls() {
         Some("https://www.shazam.com/track/valid-key".to_owned())
     );
     assert!(restored[1].page_url.is_none());
+}
+
+#[test]
+fn restored_history_keeps_every_item_while_popup_uses_only_the_newest_forty() {
+    let entries = (0..65)
+        .rev()
+        .map(|index| super::PersistedTrack {
+            title: format!("Track {index:02}"),
+            artist: "OpenShazam test".to_owned(),
+            recognized_at_utc: UNIX_EPOCH + Duration::from_secs(index),
+            track_key: None,
+            artwork_url: None,
+            hq_artwork_url: None,
+            background_artwork_url: None,
+            shazam_page_url: None,
+            source: super::RecognitionSource::Manual,
+        })
+        .collect();
+
+    let all_history = super::restore_history_tracks(entries);
+    let popup_history = popup_history_tracks(&all_history);
+
+    assert_eq!(all_history.len(), 65);
+    assert_eq!(popup_history.len(), 40);
+    assert_eq!(popup_history.first().unwrap().title, "Track 64");
+    assert_eq!(popup_history.last().unwrap().title, "Track 25");
 }
 
 #[test]
@@ -1529,7 +1672,7 @@ fn history_insert_rows_slide_independently_of_result_card() {
 }
 
 #[test]
-fn first_history_insert_slides_while_the_empty_skeleton_fades() {
+fn first_history_insert_slides_while_composition_fades_the_empty_skeleton() {
     let started_at = std::time::Instant::now();
     let first_row = Some(HistoryMutationTransition {
         started_at,
@@ -1557,13 +1700,21 @@ fn first_history_insert_slides_while_the_empty_skeleton_fades() {
         ),
         Some(1.0)
     );
-    assert!(history_transition_requires_d2d_frame(
+    assert!(!history_transition_requires_d2d_frame(
         first_row, started_at, true
+    ));
+    assert!(!history_transition_requires_d2d_frame(
+        first_row,
+        started_at + std::time::Duration::from_millis(250),
+        true
+    ));
+    assert!(history_transition_requires_d2d_frame(
+        first_row, started_at, false
     ));
     assert!(history_transition_requires_d2d_frame(
         first_row,
         started_at + std::time::Duration::from_millis(250),
-        true
+        false
     ));
     assert!(!history_transition_requires_d2d_frame(
         first_row,
@@ -1684,15 +1835,6 @@ fn windows_history_insert_preserves_scrolled_content_and_only_animates_at_top() 
 }
 
 #[test]
-fn offline_markers_are_separated_from_timeout_and_no_match() {
-    assert!(is_offline_failure("network is unreachable"));
-    assert!(is_offline_failure("could not resolve host"));
-    assert!(!is_offline_failure("request timed out"));
-    assert!(!is_offline_failure("no match"));
-    assert!(!is_offline_failure("unexpected parser failure"));
-}
-
-#[test]
 fn outer_circle_children_keep_native_base_opacities() {
     assert_eq!(OUTER_BASE_OPACITY, [0.4, 0.6]);
 }
@@ -1730,6 +1872,7 @@ fn listening_layers_match_native_z_order_without_covering_the_button() {
         [
             CompositionSceneLayer::Tagging,
             CompositionSceneLayer::HistoryScrollOverlay,
+            CompositionSceneLayer::HistoryRows,
             CompositionSceneLayer::HistoryOverlay,
             CompositionSceneLayer::ResultOverlay,
         ]
@@ -1854,8 +1997,7 @@ fn composition_history_overlays_capture_insert_and_scroll_surfaces() {
     use super::{
         CompositionHistoryOverlay, CompositionHistoryScrollOverlay, CompositionResultOverlay,
         HistoryCompositionKey, HistoryMutationEvent, HistoryMutationTransition,
-        HistoryScrollAnimation, Interface, LayeredSurface, D2D_SIZE_U, HISTORY_HEIGHT,
-        HISTORY_ROW_PITCH, TOP_HEIGHT,
+        HistoryScrollAnimation, Interface, D2D_SIZE_U, HISTORY_HEIGHT, HISTORY_ROW_PITCH,
     };
 
     unsafe {
@@ -1870,7 +2012,7 @@ fn composition_history_overlays_capture_insert_and_scroll_surfaces() {
         let class_name = super::wide("STATIC");
         let title = super::wide("OpenShazam History Composition Test");
         let hwnd = super::CreateWindowExW(
-            super::WS_EX_LAYERED,
+            windows::Win32::UI::WindowsAndMessaging::WS_EX_NOREDIRECTIONBITMAP,
             super::PCWSTR(class_name.as_ptr()),
             super::PCWSTR(title.as_ptr()),
             super::WS_POPUP,
@@ -1886,7 +2028,10 @@ fn composition_history_overlays_capture_insert_and_scroll_surfaces() {
         .unwrap();
         let result = (|| -> windows::core::Result<()> {
             let compositor = super::Compositor::new()?;
-            let result_overlay = CompositionResultOverlay::new(&compositor, 96, 10.0)?;
+            let d2d_factory: super::ID2D1Factory =
+                super::D2D1CreateFactory(super::D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let result_overlay =
+                CompositionResultOverlay::new(&compositor, &d2d_factory, 96, 10.0)?;
             let mut history = CompositionHistoryOverlay::new(
                 &compositor,
                 &result_overlay._graphics_device,
@@ -1902,14 +2047,14 @@ fn composition_history_overlays_capture_insert_and_scroll_surfaces() {
             root.Children()?.InsertAtTop(scroll.viewport())?;
             target.SetRoot(&root)?;
 
-            let mut previous_frame = LayeredSurface::new(380, 620)?;
-            let history_top = 10.0 + TOP_HEIGHT as f32;
-            {
-                let old_pixels = previous_frame.pixel_bytes_mut();
-                old_pixels.fill(0);
-                let old_marker = (history_top as usize * 380 + 3) * 4;
-                old_pixels[old_marker..old_marker + 4].copy_from_slice(&[11, 22, 33, 255]);
-            }
+            let previous_size = D2D_SIZE_U {
+                width: 380,
+                height: HISTORY_HEIGHT as u32,
+            };
+            let mut previous_pixels =
+                vec![0; previous_size.width as usize * previous_size.height as usize * 4];
+            let old_marker = (3 * previous_size.width as usize + 3) * 4;
+            previous_pixels[old_marker..old_marker + 4].copy_from_slice(&[11, 22, 33, 255]);
 
             let row_width = 380_usize;
             let row_height = HISTORY_ROW_PITCH as usize;
@@ -1925,9 +2070,9 @@ fn composition_history_overlays_capture_insert_and_scroll_surfaces() {
             };
             history.capture_and_animate(
                 &compositor,
-                &previous_frame,
+                &previous_pixels,
+                previous_size,
                 &row_pixels,
-                history_top,
                 10.0,
                 96,
                 HistoryMutationTransition {
@@ -1943,7 +2088,7 @@ fn composition_history_overlays_capture_insert_and_scroll_surfaces() {
             assert_eq!(&history.pixels[..4], &[44, 55, 66, 255]);
             let old_row_start = row_width * row_height * 4;
             assert_eq!(
-                &history.pixels[old_row_start + 3 * 4..old_row_start + 4 * 4],
+                &history.pixels[old_row_start + old_marker..old_row_start + old_marker + 4],
                 &[11, 22, 33, 255]
             );
             assert!(history.matches_key(key));
@@ -1955,9 +2100,9 @@ fn composition_history_overlays_capture_insert_and_scroll_surfaces() {
             };
             history.capture_and_animate(
                 &compositor,
-                &previous_frame,
+                &previous_pixels,
+                previous_size,
                 &row_pixels,
-                history_top,
                 10.0,
                 96,
                 HistoryMutationTransition {
@@ -1972,7 +2117,7 @@ fn composition_history_overlays_capture_insert_and_scroll_surfaces() {
             )?;
             assert_eq!(&history.pixels[..4], &[44, 55, 66, 255]);
             assert_eq!(
-                &history.pixels[old_row_start + 3 * 4..old_row_start + 4 * 4],
+                &history.pixels[old_row_start + old_marker..old_row_start + old_marker + 4],
                 &[0, 0, 0, 0]
             );
             assert!(history.matches_key(first_key));
@@ -1982,6 +2127,25 @@ fn composition_history_overlays_capture_insert_and_scroll_surfaces() {
             assert!(history.size.height > (HISTORY_HEIGHT as f32 + HISTORY_ROW_PITCH) as u32);
             history.hide()?;
             assert!(!history.matches_key(first_key));
+
+            let static_size = D2D_SIZE_U {
+                width: 380,
+                height: HISTORY_HEIGHT as u32,
+            };
+            let static_pixels =
+                vec![64; static_size.width as usize * static_size.height as usize * 4];
+            scroll.upload_static_snapshot(
+                &compositor,
+                &result_overlay._graphics_device,
+                &static_pixels,
+                static_size,
+                10.0,
+                96,
+            )?;
+            assert!(scroll.active());
+            assert!(!scroll.matches(Instant::now()));
+            scroll.hide()?;
+            assert!(!scroll.active());
 
             let scroll_size = D2D_SIZE_U {
                 width: 380,
@@ -2021,7 +2185,7 @@ fn composition_history_overlays_capture_insert_and_scroll_surfaces() {
 #[ignore = "requires the Windows Composition graphics device; run explicitly on Windows"]
 fn composition_result_overlay_uploads_pixels_and_resizes_at_fractional_dpi() {
     use super::{
-        result_card_easing, CompositionResultOverlay, Interface, LayeredSurface,
+        result_card_easing, ArrowEdge, CompositionFrame, CompositionResultOverlay, Interface,
         ResultOverlayMotionAnimation, ResultOverlayMotionKey, RESULT_CARD_TRANSITION,
     };
 
@@ -2037,7 +2201,7 @@ fn composition_result_overlay_uploads_pixels_and_resizes_at_fractional_dpi() {
         let class_name = super::wide("STATIC");
         let title = super::wide("OpenShazam Composition Surface Test");
         let hwnd = super::CreateWindowExW(
-            super::WS_EX_LAYERED,
+            windows::Win32::UI::WindowsAndMessaging::WS_EX_NOREDIRECTIONBITMAP,
             super::PCWSTR(class_name.as_ptr()),
             super::PCWSTR(title.as_ptr()),
             super::WS_POPUP,
@@ -2053,37 +2217,41 @@ fn composition_result_overlay_uploads_pixels_and_resizes_at_fractional_dpi() {
         .unwrap();
         let result = (|| -> windows::core::Result<()> {
             let compositor = super::Compositor::new()?;
-            let mut overlay = CompositionResultOverlay::new(&compositor, 96, 10.0)?;
+            let d2d_factory: super::ID2D1Factory =
+                super::D2D1CreateFactory(super::D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let mut overlay = CompositionResultOverlay::new(&compositor, &d2d_factory, 96, 10.0)?;
+            let mut frame =
+                CompositionFrame::new(&compositor, &overlay._graphics_device, 380, 610, 96)?;
+            let mut frame_pixels = vec![0; 380 * 610 * 4];
+            frame_pixels[..4].copy_from_slice(&[16, 32, 64, 255]);
+            assert!(frame.update(&frame_pixels, 380, 610)?);
+            assert!(!frame.update(&frame_pixels, 380, 610)?);
+            frame_pixels[..4].copy_from_slice(&[32, 64, 128, 255]);
+            assert!(frame.update(&frame_pixels, 380, 610)?);
+            let resized_frame_pixels = vec![0; 475 * 763 * 4];
+            assert!(frame.update(&resized_frame_pixels, 475, 763)?);
             let desktop_interop: super::ICompositorDesktopInterop = compositor.cast()?;
             let target = desktop_interop.CreateDesktopWindowTarget(hwnd, true)?;
             let root = compositor.CreateContainerVisual()?;
             root.SetSize(super::Vector2 { X: 380.0, Y: 610.0 })?;
             root.Children()?.InsertAtTop(&overlay.viewport)?;
             target.SetRoot(&root)?;
-            let mut source_96 = LayeredSurface::new(380, 610)?;
-            let first_content_pixel_96 = 10 * 380 * 4;
-            {
-                let bytes_96 = source_96.pixel_bytes_mut();
-                bytes_96.fill(0);
-                bytes_96[first_content_pixel_96..first_content_pixel_96 + 4]
-                    .copy_from_slice(&[0, 0, 0, 255]);
-            }
-            overlay.update_from_layered(&source_96, 10.0, 10.0, 96)?;
+            let width_96 = super::composition_pixel_size(super::CONTENT_WIDTH as f32, 96).unwrap();
+            let height_96 = super::composition_pixel_size(super::TOP_HEIGHT as f32, 96).unwrap();
+            let mut pixels_96 = vec![0; width_96 as usize * height_96 as usize * 4];
+            pixels_96[..4].copy_from_slice(&[0, 0, 0, 255]);
+            overlay.update_from_pixels(&pixels_96, 10.0, 96)?;
+            pixels_96[..4].copy_from_slice(&[32, 64, 128, 255]);
+            overlay.update_from_pixels(&pixels_96, 10.0, 96)?;
+            overlay.set_close_icon_position(ArrowEdge::Top)?;
 
-            source_96.pixel_bytes_mut()[first_content_pixel_96..first_content_pixel_96 + 4]
-                .copy_from_slice(&[32, 64, 128, 255]);
-            overlay.update_from_layered(&source_96, 10.0, 10.0, 96)?;
-            source_96.present(hwnd, 255)?;
-
-            let mut source_120 = LayeredSurface::new(475, 280)?;
-            let first_content_pixel_120 = 16 * 475 * 4;
-            {
-                let bytes_120 = source_120.pixel_bytes_mut();
-                bytes_120.fill(0);
-                bytes_120[first_content_pixel_120..first_content_pixel_120 + 4]
-                    .copy_from_slice(&[16, 32, 64, 255]);
-            }
-            overlay.update_from_layered(&source_120, 10.0, 10.0, 120)?;
+            let width_120 =
+                super::composition_pixel_size(super::CONTENT_WIDTH as f32, 120).unwrap();
+            let height_120 = super::composition_pixel_size(super::TOP_HEIGHT as f32, 120).unwrap();
+            let mut pixels_120 = vec![0; width_120 as usize * height_120 as usize * 4];
+            pixels_120[..4].copy_from_slice(&[16, 32, 64, 255]);
+            overlay.update_from_pixels(&pixels_120, 10.0, 120)?;
+            overlay.set_close_icon_position(ArrowEdge::Bottom)?;
             overlay.animate_position(
                 &compositor,
                 &ResultOverlayMotionAnimation {
@@ -2126,7 +2294,9 @@ fn composition_status_text_renders_transitions_and_resizes_at_fractional_dpi() {
         .unwrap();
         let result = (|| -> windows::core::Result<()> {
             let compositor = super::Compositor::new()?;
-            let overlay = CompositionResultOverlay::new(&compositor, 96, 10.0)?;
+            let d2d_factory: super::ID2D1Factory =
+                super::D2D1CreateFactory(super::D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let overlay = CompositionResultOverlay::new(&compositor, &d2d_factory, 96, 10.0)?;
             let write_factory: super::IDWriteFactory =
                 super::DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let mut status = CompositionStatusText::new(
@@ -2192,6 +2362,20 @@ fn composition_status_text_renders_transitions_and_resizes_at_fractional_dpi() {
             assert_eq!(status.labels[0].size.width, 475);
             assert_eq!(status.labels[0].size.height, 24);
             assert_eq!(status.dpi, 120);
+
+            status.hide()?;
+            assert_eq!(status.root.Opacity()?, 0.0);
+            status.update(
+                StatusTextSnapshot {
+                    current: Some(StatusTextLabel::Ready),
+                    previous: None,
+                    transition_started_at: None,
+                },
+                transition_started_at + super::Duration::from_millis(600),
+                10.0,
+                120,
+            )?;
+            assert_eq!(status.root.Opacity()?, 1.0);
             Ok(())
         })();
         drop(dispatcher);
@@ -2437,7 +2621,7 @@ fn result_details_keep_the_derived_164_point_text_column() {
 
 #[test]
 fn result_details_stack_tracks_artwork_center_and_expands_for_wrapping() {
-    let single_line = result_details_rects(10.0, 24.0, 18.0);
+    let single_line = result_details_rects(10.0, ArrowEdge::Top, 24.0, 18.0);
     assert_eq!(single_line.title.top, 81.5);
     assert_eq!(single_line.title.bottom, 105.5);
     assert_eq!(single_line.artist.top, 110.5);
@@ -2447,10 +2631,20 @@ fn result_details_stack_tracks_artwork_center_and_expands_for_wrapping() {
         105.0
     );
 
-    let wrapped = result_details_rects(10.0, 48.0, 36.0);
+    let wrapped = result_details_rects(10.0, ArrowEdge::Top, 48.0, 36.0);
     assert_eq!(wrapped.title.top, 60.5);
     assert_eq!(wrapped.artist.bottom, 149.5);
     assert_eq!((wrapped.title.top + wrapped.artist.bottom) * 0.5, 105.0);
+
+    let bottom_arrow = result_details_rects(10.0, ArrowEdge::Bottom, 48.0, 36.0);
+    let artwork = result_artwork_rect(10.0, ArrowEdge::Bottom);
+    assert_eq!((artwork.top + artwork.bottom) * 0.5, 95.0);
+    assert_eq!(
+        (bottom_arrow.title.top + bottom_arrow.artist.bottom) * 0.5,
+        95.0
+    );
+    assert!(bottom_arrow.title.top >= artwork.top);
+    assert!(bottom_arrow.artist.bottom <= artwork.bottom);
 }
 
 #[test]
@@ -2463,11 +2657,14 @@ fn ui235_history_text_stack_uses_measured_lines_and_stays_inside_89_dip_row() {
     assert!(text.title.top >= top);
     assert!(text.date.bottom <= top + HISTORY_ROW_HEIGHT);
 
-    // Result text uses measured DirectWrite line heights too. The
-    // title/artist stack remains centered inside the fixed 180-DIP header.
-    let result = result_details_rects(0.0, 80.0, 74.0);
-    assert!(result.title.top >= 0.0);
-    assert!(result.artist.bottom <= TOP_HEIGHT as f32);
+    // Result text stays within the artwork's 150-DIP vertical viewport even
+    // when the measured title/artist stack is taller than the native bounds.
+    let result = result_details_rects(0.0, ArrowEdge::Top, 80.0, 74.0);
+    let artwork = result_artwork_rect(0.0, ArrowEdge::Top);
+    assert!(result.title.top < artwork.top);
+    assert!(result.artist.bottom > artwork.bottom);
+    assert!(artwork.top >= 0.0);
+    assert!(artwork.bottom <= TOP_HEIGHT as f32);
 }
 
 #[test]
@@ -2701,7 +2898,7 @@ fn auto_wave_and_button_spring_start_before_capture_and_keep_the_same_clock() {
     );
     assert_eq!(
         status_text_snapshot(&starting, None).current,
-        Some(super::StatusTextLabel::AutoOn)
+        Some(super::StatusTextLabel::AutoStarting)
     );
     assert!(phase_needs_frame_at(&starting, auto_started));
     assert!(phase_needs_frame_at(
@@ -2726,7 +2923,10 @@ fn auto_wave_and_button_spring_start_before_capture_and_keep_the_same_clock() {
         phase_animation_state(&manual_starting),
         (ui_model::TaggingMode::Ready, true, false)
     );
-    assert_eq!(status_text_snapshot(&manual_starting, None).current, None);
+    assert_eq!(
+        status_text_snapshot(&manual_starting, None).current,
+        Some(super::StatusTextLabel::Starting)
+    );
     assert_eq!(
         capture_animation_start(&manual_starting, CaptureMode::Manual, capture_event),
         capture_event
@@ -2840,7 +3040,7 @@ fn composition_result_overlay_suppresses_redundant_d2d_animation_redraws() {
     assert!(!super::animation_needs_d2d_redraw(
         &no_match, false, true, true
     ));
-    // Composition failure must keep the D2D fallback repaint active.
+    // Composition failure must keep the Composition base-frame fallback repaint active.
     assert!(super::animation_needs_d2d_redraw(
         &matched, false, false, false
     ));
@@ -2925,6 +3125,227 @@ fn no_match_keeps_high_resolution_ticks_through_both_position_springs() {
         returned_to_ready_at: None,
     };
     assert!(!animation_needs_frame(&composition_only, false));
+}
+
+#[test]
+#[ignore = "requires the Windows Composition dispatcher and graphics device; run explicitly on Windows"]
+fn composition_base_frame_attaches_to_no_redirection_window() {
+    use super::{
+        composition_button_pixel_snap_offset, CompositionFrame, CompositionResultOverlay, Interface,
+    };
+
+    unsafe {
+        super::CoInitializeEx(None, super::COINIT_APARTMENTTHREADED).unwrap();
+        let dispatcher = super::CreateDispatcherQueueController(super::DispatcherQueueOptions {
+            dwSize: std::mem::size_of::<super::DispatcherQueueOptions>() as u32,
+            threadType: super::DQTYPE_THREAD_CURRENT,
+            apartmentType: super::DQTAT_COM_STA,
+        })
+        .unwrap();
+        let instance = super::GetModuleHandleW(None).unwrap();
+        let class_name = super::wide("STATIC");
+        let title = super::wide("OpenShazam Composition Frame Test");
+        let hwnd = super::CreateWindowExW(
+            super::WS_EX_TOOLWINDOW | super::WS_EX_NOREDIRECTIONBITMAP,
+            super::PCWSTR(class_name.as_ptr()),
+            super::PCWSTR(title.as_ptr()),
+            super::WS_POPUP,
+            0,
+            0,
+            475,
+            775,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .unwrap();
+        let result = (|| -> windows::core::Result<()> {
+            let compositor = super::Compositor::new()?;
+            let d2d_factory: super::ID2D1Factory =
+                super::D2D1CreateFactory(super::D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let overlay = CompositionResultOverlay::new(&compositor, &d2d_factory, 120, 10.0)?;
+            let frame =
+                CompositionFrame::new(&compositor, &overlay._graphics_device, 475, 775, 120)?;
+            let desktop_interop: super::ICompositorDesktopInterop = compositor.cast()?;
+            let target = desktop_interop.CreateDesktopWindowTarget(hwnd, true)?;
+            let root = compositor.CreateContainerVisual()?;
+            root.SetSize(super::Vector2 { X: 380.0, Y: 620.0 })?;
+            root.SetScale(super::Vector3 {
+                X: 1.25,
+                Y: 1.25,
+                Z: 1.0,
+            })?;
+            let root_offset = composition_button_pixel_snap_offset(120, 10.0);
+            root.SetOffset(root_offset)?;
+            frame.set_root_offset(root_offset)?;
+            root.Children()?.InsertAtTop(&frame.visual)?;
+            let drawing = frame.begin_draw()?;
+            let context = drawing.context();
+            context.SetDpi(120.0, 120.0);
+            let offset = drawing.offset();
+            context.SetTransform(&super::Matrix3x2 {
+                M11: 1.0,
+                M22: 1.0,
+                M31: offset.x as f32 * 0.8,
+                M32: offset.y as f32 * 0.8,
+                ..Default::default()
+            });
+            let opaque = super::d2d_color(20, 80, 160, 1.0);
+            context.Clear(Some(&super::d2d_color(0, 0, 0, 0.0)));
+            let brush = context.CreateSolidColorBrush(&opaque, None)?;
+            context.FillRectangle(&super::rect(0.0, 0.0, 380.0, 620.0), &brush);
+            drawing.end()?;
+            target.SetRoot(&root)?;
+            Ok(())
+        })();
+        let _ = super::DestroyWindow(hwnd);
+        drop(dispatcher);
+        super::CoUninitialize();
+        result.unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a Windows Composition dispatcher and graphics device; run explicitly on Windows"]
+fn composition_scene_background_tracks_theme_clip_and_fractional_dpi() {
+    use super::{ArrowEdge, Theme};
+
+    unsafe {
+        super::CoInitializeEx(None, super::COINIT_APARTMENTTHREADED).unwrap();
+        let dispatcher = super::CreateDispatcherQueueController(super::DispatcherQueueOptions {
+            dwSize: std::mem::size_of::<super::DispatcherQueueOptions>() as u32,
+            threadType: super::DQTYPE_THREAD_CURRENT,
+            apartmentType: super::DQTAT_COM_STA,
+        })
+        .unwrap();
+        let instance = super::GetModuleHandleW(None).unwrap();
+        let class_name = super::wide("STATIC");
+        let title = super::wide("OpenShazam Composition Scene Test");
+        let hwnd = super::CreateWindowExW(
+            super::WS_EX_TOOLWINDOW | super::WS_EX_NOREDIRECTIONBITMAP,
+            super::PCWSTR(class_name.as_ptr()),
+            super::PCWSTR(title.as_ptr()),
+            super::WS_POPUP,
+            0,
+            0,
+            475,
+            775,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .unwrap();
+        let result = (|| -> windows::core::Result<()> {
+            let compositor = super::Compositor::new()?;
+            let d2d_factory: super::ID2D1Factory =
+                super::D2D1CreateFactory(super::D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let write_factory: super::IDWriteFactory =
+                super::DWriteCreateFactory(super::DWRITE_FACTORY_TYPE_SHARED)?;
+            let mut scene = super::composition_scene::CompositionScene::new(
+                hwnd,
+                super::D2D_SIZE_U {
+                    width: 475,
+                    height: 775,
+                },
+                &d2d_factory,
+                &write_factory,
+                &compositor,
+                Theme::Dark,
+                ArrowEdge::Top,
+                190.0,
+                120,
+                false,
+            )?;
+            assert!(!scene.base_frame_created());
+            assert!(!scene.base_frame_visible());
+            scene.set_base_frame_visible(true)?;
+            assert!(scene.base_frame_created());
+            assert!(scene.base_frame_visible());
+            scene.set_base_frame_visible(false)?;
+            assert!(!scene.base_frame_visible());
+            scene.set_theme(Theme::Light)?;
+            scene.set_theme(Theme::Dark)?;
+            scene.set_dpi(120)?;
+            let skeleton_fade_started_at = Instant::now();
+            let first_history_insert = Some(HistoryMutationTransition {
+                started_at: skeleton_fade_started_at,
+                event: HistoryMutationEvent::Insert {
+                    index: 0,
+                    previous_count: 0,
+                },
+            });
+            assert!(scene.update_skeleton_visibility(
+                false,
+                first_history_insert,
+                skeleton_fade_started_at,
+            )?);
+            assert!(scene.update_skeleton_visibility(
+                false,
+                first_history_insert,
+                skeleton_fade_started_at + std::time::Duration::from_millis(125),
+            )?);
+            assert!(!scene.update_skeleton_visibility(
+                false,
+                None,
+                skeleton_fade_started_at + std::time::Duration::from_millis(250),
+            )?);
+            assert!(scene.update_skeleton_visibility(
+                true,
+                None,
+                skeleton_fade_started_at + std::time::Duration::from_millis(251),
+            )?);
+            scene.update_header_controls(true, false, ArrowEdge::Top, 10.0, 120)?;
+            scene.update_header_controls(false, true, ArrowEdge::Top, 10.0, 120)?;
+            let top_outline =
+                super::create_popup_outline_geometry(&d2d_factory, ArrowEdge::Top, 190.0)?;
+            scene.update_popup_clip(&top_outline, ArrowEdge::Top, 190.0)?;
+            scene.update_header_fill(
+                &top_outline,
+                (ArrowEdge::Top, 190.0f32.to_bits()),
+                [(0, 0, 0), (55, 66, 73)],
+                10.0,
+            )?;
+            let bottom_outline =
+                super::create_popup_outline_geometry(&d2d_factory, ArrowEdge::Bottom, 190.0)?;
+            scene.update_popup_clip(&bottom_outline, ArrowEdge::Bottom, 190.0)?;
+            scene.update_header_controls(true, false, ArrowEdge::Bottom, 0.0, 120)?;
+            scene.update_header_controls(false, false, ArrowEdge::Bottom, 0.0, 120)?;
+            scene.update_header_fill(
+                &bottom_outline,
+                (ArrowEdge::Bottom, 190.0f32.to_bits()),
+                [(188, 205, 216), (244, 247, 249)],
+                0.0,
+            )?;
+            scene.update_feedback(
+                &write_factory,
+                super::FeedbackState::Error("Composition feedback test"),
+                Theme::Light,
+                0.0,
+                120,
+            )?;
+            scene.update_feedback(
+                &write_factory,
+                super::FeedbackState::Timeout,
+                Theme::Dark,
+                10.0,
+                144,
+            )?;
+            scene.update_feedback(
+                &write_factory,
+                super::FeedbackState::Hidden,
+                Theme::Dark,
+                10.0,
+                144,
+            )?;
+            Ok(())
+        })();
+        let _ = super::DestroyWindow(hwnd);
+        drop(dispatcher);
+        super::CoUninitialize();
+        result.unwrap();
+    }
 }
 
 #[test]
@@ -3171,4 +3592,159 @@ fn composition_auto_shadow_uses_button_viewport_for_336pt_mask() {
         CoUninitialize();
         result.unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires the Windows Composition graphics device; run explicitly on Windows"]
+fn composition_gpu_raster_target_preserves_pixels_and_antialiases_text_at_fractional_dpi() {
+    use super::{CompositionRasterTarget, CompositionResultOverlay, D2D_SIZE_U};
+
+    unsafe {
+        super::CoInitializeEx(None, super::COINIT_APARTMENTTHREADED).unwrap();
+        let dispatcher = super::CreateDispatcherQueueController(super::DispatcherQueueOptions {
+            dwSize: std::mem::size_of::<super::DispatcherQueueOptions>() as u32,
+            threadType: super::DQTYPE_THREAD_CURRENT,
+            apartmentType: super::DQTAT_COM_STA,
+        })
+        .unwrap();
+        let result =
+            (|| -> windows::core::Result<()> {
+                let compositor = super::Compositor::new()?;
+                let d2d_factory: super::ID2D1Factory =
+                    super::D2D1CreateFactory(super::D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+                let overlay = CompositionResultOverlay::new(&compositor, &d2d_factory, 120, 0.0)?;
+                let reference = overlay.create_rendering_context()?;
+                let raster = CompositionRasterTarget::new(
+                    &reference,
+                    D2D_SIZE_U {
+                        width: 12,
+                        height: 6,
+                    },
+                    120,
+                )?;
+                raster.context.BeginDraw();
+                raster.clear();
+                let red = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                };
+                let brush = raster.context.CreateSolidColorBrush(&red, None)?;
+                raster
+                    .context
+                    .FillRectangle(&super::rect(0.0, 0.0, 4.8, 4.8), &brush);
+                raster.context.EndDraw(None, None)?;
+                let pixels = raster.read_pixels()?;
+                assert_eq!(&pixels[..4], &[0, 0, 255, 255]);
+                assert_eq!(&pixels[8 * 4..8 * 4 + 4], &[0, 0, 0, 0]);
+
+                let text_raster = CompositionRasterTarget::new(
+                    &reference,
+                    D2D_SIZE_U {
+                        width: 160,
+                        height: 40,
+                    },
+                    120,
+                )?;
+                text_raster
+                    .context
+                    .SetTextAntialiasMode(super::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                let write_factory: super::IDWriteFactory =
+                    super::DWriteCreateFactory(super::DWRITE_FACTORY_TYPE_SHARED)?;
+                let format = super::create_text_format_with_locale(
+                    &write_factory,
+                    18.0,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_NORMAL,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_LEADING,
+                    "en-US",
+                )?;
+                let white = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                };
+                let brush = text_raster.context.CreateSolidColorBrush(&white, None)?;
+                let text = "Shazam".encode_utf16().collect::<Vec<_>>();
+                text_raster.context.BeginDraw();
+                text_raster.clear();
+                text_raster.context.DrawText(
+                    &text,
+                    &format,
+                    &super::rect(1.0, 1.0, 150.0, 37.0),
+                    &brush,
+                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    super::DWRITE_MEASURING_MODE_NATURAL,
+                );
+                text_raster.context.EndDraw(None, None)?;
+                let text_pixels = text_raster.read_pixels()?;
+                let alpha_values = text_pixels.chunks_exact(4).map(|pixel| pixel[3]);
+                assert!(
+                    alpha_values.clone().any(|alpha| alpha == 255),
+                    "DirectWrite text is rasterized into the Composition-device surface"
+                );
+                assert!(
+                alpha_values.into_iter().any(|alpha| (1..255).contains(&alpha)),
+                "grayscale text antialiasing retains fractional glyph-edge coverage at 125% DPI"
+            );
+                Ok(())
+            })();
+        drop(dispatcher);
+        super::CoUninitialize();
+        result.unwrap();
+    }
+}
+
+#[test]
+fn composition_frame_is_used_only_when_a_visible_layer_needs_its_fallback() {
+    use super::renderer::composition_frame_fallback_required;
+
+    let ready = MainPhase::Ready;
+    assert!(!composition_frame_fallback_required(
+        &ready, false, false, true, true, true, true, true, true, true,
+    ));
+    // Settled history stays in the Composition base frame; the scrolling
+    // surface is active only during an actual transition.
+    assert!(composition_frame_fallback_required(
+        &ready, true, false, true, true, true, false, true, true, true,
+    ));
+    assert!(composition_frame_fallback_required(
+        &ready, false, false, false, true, true, true, true, true, true,
+    ));
+    assert!(composition_frame_fallback_required(
+        &ready, false, false, true, true, false, true, true, true, true,
+    ));
+    assert!(composition_frame_fallback_required(
+        &ready, true, false, true, true, true, true, false, true, true,
+    ));
+    assert!(composition_frame_fallback_required(
+        &ready, false, false, true, true, true, true, false, true, true,
+    ));
+    assert!(composition_frame_fallback_required(
+        &ready, true, true, true, true, false, true, true, true, true,
+    ));
+    assert!(!composition_frame_fallback_required(
+        &ready, true, true, true, true, true, true, true, true, true,
+    ));
+
+    let now = Instant::now();
+    let no_match = MainPhase::NoMatch {
+        entered_at: now,
+        returned_to_ready_at: None,
+    };
+    assert!(!composition_frame_fallback_required(
+        &no_match, true, false, true, false, true, true, false, true, true,
+    ));
+    assert!(composition_frame_fallback_required(
+        &no_match, true, false, true, false, true, true, false, true, false,
+    ));
+
+    let timeout = MainPhase::Timeout {
+        mode: CaptureMode::Manual,
+        entered_at: now,
+    };
+    assert!(composition_frame_fallback_required(
+        &timeout, true, false, true, false, true, true, false, false, true,
+    ));
 }

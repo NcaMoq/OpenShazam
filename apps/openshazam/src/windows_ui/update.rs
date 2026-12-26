@@ -1,9 +1,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use super::internal_log::{log_internal_error, log_internal_failure};
 use super::recognition::{request_capture_cancel, start_capture};
 use super::{
-    capture_mode_in_progress, ui_language, wide, AppState, UiLanguage, TIMER_UPDATE_COMPLETION,
-    UPDATE_COMPLETION_POLL_MS, WM_UPDATE_INSTALL_CONFIRM, WM_UPDATE_WORKER_COMPLETED,
+    capture_mode_in_progress, localized_ui_error, ui_language, wide, AppState, UiErrorText,
+    UiLanguage, TIMER_UPDATE_COMPLETION, UPDATE_COMPLETION_POLL_MS, WM_UPDATE_INSTALL_CONFIRM,
+    WM_UPDATE_WORKER_COMPLETED,
 };
 use crate::windows_update::{try_begin_update_operation, UpdateCandidate};
 use std::{
@@ -89,7 +91,7 @@ impl Drop for StagedInstallerPath {
         if let Err(error) =
             crate::windows_update::remove_staged_installer(&path, &self.expected_name)
         {
-            eprintln!("OpenShazam could not remove a staged update installer: {error}");
+            log_internal_failure("update.staged_installer_cleanup_failed", &error);
         }
     }
 }
@@ -175,6 +177,21 @@ pub(super) fn set_update_status(
     }
 }
 
+pub(super) fn set_update_error(
+    app: &mut AppState,
+    version: &str,
+    event: &'static str,
+    error: UiErrorText,
+) {
+    log_internal_error(event, None);
+    set_update_status(
+        app,
+        UpdateStatus::Error,
+        version,
+        localized_ui_error(error, ui_language()),
+    );
+}
+
 fn sync_update_completion_timer(app: &AppState) {
     unsafe {
         if app.update_operation_active {
@@ -185,7 +202,7 @@ fn sync_update_completion_timer(app: &AppState) {
                 None,
             ) == 0
             {
-                eprintln!("Could not schedule the update completion fallback timer.");
+                log_internal_error("update.completion_timer_start_failed", None);
             }
         } else {
             let _ = KillTimer(Some(app.main_hwnd), TIMER_UPDATE_COMPLETION);
@@ -226,10 +243,14 @@ pub(super) unsafe fn begin_update_check(app: &mut AppState, interactive: bool) {
         });
     match spawned {
         Ok(worker) => app.update_workers.push(worker),
-        Err(error) => {
+        Err(_error) => {
             app.update_operation_active = false;
-            set_update_status(app, UpdateStatus::Error, "", &error.to_string());
-            eprintln!("Could not start the Shazam update check: {error}");
+            set_update_error(
+                app,
+                "",
+                "update.check_worker_start_failed",
+                UiErrorText::UpdateCheck,
+            );
         }
     }
 }
@@ -239,7 +260,7 @@ fn reap_finished_update_workers(app: &mut AppState) {
     for worker in app.update_workers.drain(..) {
         if worker.is_finished() {
             if worker.join().is_err() {
-                eprintln!("An OpenShazam update worker stopped unexpectedly.");
+                log_internal_error("update.worker_join_failed", None);
             }
         } else {
             unfinished.push(worker);
@@ -255,7 +276,7 @@ pub(super) fn cancel_and_join_update_workers(app: &mut AppState) {
     }
     for worker in app.update_workers.drain(..) {
         if worker.join().is_err() {
-            eprintln!("An OpenShazam update worker stopped unexpectedly during shutdown.");
+            log_internal_error("update.shutdown_worker_join_failed", None);
         }
     }
 }
@@ -285,12 +306,10 @@ fn post_update_completion(
     }) {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
-            eprintln!(
-                "Could not wake the OpenShazam UI for an update completion; the fallback timer will drain it: {error}"
-            );
+            log_internal_failure("update.completion_wake_failed", &error);
         }
         Err(_) => {
-            eprintln!("The OpenShazam UI closed before it could receive an update completion.");
+            log_internal_error("update.completion_queue_closed", None);
         }
     }
 }
@@ -320,7 +339,7 @@ pub(super) unsafe fn drain_update_worker_completions(app: &mut AppState) {
 }
 
 unsafe fn show_update_message(hwnd: HWND, message: &str, flags: u32) -> i32 {
-    let title = wide("Shazam");
+    let title = wide("OpenShazam");
     let body = wide(message);
     // SAFETY: The caller supplies the live owner HWND on the UI thread; both
     // NUL-terminated UTF-16 buffers outlive the synchronous modal call.
@@ -342,9 +361,8 @@ pub(super) unsafe fn handle_update_check_completed(
     app.update_operation_active = false;
     let (interactive, result) = payload;
     match result {
-        Err(error) => {
-            set_update_status(app, UpdateStatus::Error, "", &error);
-            eprintln!("Shazam could not check for updates: {error}");
+        Err(_error) => {
+            set_update_error(app, "", "update.check_failed", UiErrorText::UpdateCheck);
         }
         Ok(None) => {
             app.update_last_checked = SystemTime::now()
@@ -418,9 +436,14 @@ pub(super) unsafe fn begin_update_download(
         });
     match spawned {
         Ok(worker) => app.update_workers.push(worker),
-        Err(error) => {
+        Err(_error) => {
             app.update_operation_active = false;
-            set_update_status(app, UpdateStatus::Error, "", &error.to_string());
+            set_update_error(
+                app,
+                "",
+                "update.download_worker_start_failed",
+                UiErrorText::UpdateDownload,
+            );
         }
     }
 }
@@ -436,12 +459,12 @@ pub(super) unsafe fn handle_update_download_completed(
         result,
     } = payload;
     match result {
-        Err(error) => {
-            set_update_status(
+        Err(_error) => {
+            set_update_error(
                 app,
-                UpdateStatus::Error,
                 &candidate.manifest.version,
-                &error,
+                "update.download_failed",
+                UiErrorText::UpdateDownload,
             );
         }
         Ok(installer) => {
@@ -467,7 +490,7 @@ pub(super) unsafe fn handle_update_download_completed(
             match action {
                 DownloadCompletionAction::Confirm => {
                     let version = candidate.manifest.version.clone();
-                    if let Err(error) = super::message_payload::post(
+                    if let Err(_error) = super::message_payload::post(
                         app.main_hwnd,
                         app.message_generation,
                         WM_UPDATE_INSTALL_CONFIRM,
@@ -477,11 +500,11 @@ pub(super) unsafe fn handle_update_download_completed(
                         },
                     ) {
                         app.update_operation_active = false;
-                        set_update_status(
+                        set_update_error(
                             app,
-                            UpdateStatus::Error,
                             &version,
-                            &format!("Could not request update confirmation: {error}"),
+                            "update.confirmation_queue_failed",
+                            UiErrorText::UpdateInstall,
                         );
                     }
                 }
@@ -597,19 +620,12 @@ pub(super) fn advance_pending_update_install(app: &mut AppState) {
                 .take()
                 .expect("pending update was checked above");
             app.update_operation_active = false;
-            let detail = match ui_language() {
-                UiLanguage::Japanese => {
-                    "認識を停止できなかったため、更新を開始できませんでした。認識を手動で停止してから再試行してください。"
-                }
-                UiLanguage::English => {
-                    "Could not stop recognition in time. Stop it manually and try again."
-                }
-            };
+            log_internal_error("update.capture_stop_timeout", None);
             set_update_status(
                 app,
                 UpdateStatus::Error,
                 &pending.candidate.manifest.version,
-                detail,
+                localized_ui_error(UiErrorText::UpdateStopCapture, ui_language()),
             );
             drop(pending);
             resume_auto_shazam_after_update(app);
@@ -640,7 +656,7 @@ pub(super) fn cancel_pending_automatic_update_install(app: &mut AppState) {
     resume_auto_shazam_after_update(app);
 }
 
-pub(super) fn abort_pending_update_after_cancel_failure(app: &mut AppState, reason: &str) {
+pub(super) fn abort_pending_update_after_cancel_failure(app: &mut AppState, _reason: &str) {
     let Some(pending) = app.pending_update_install.take() else {
         return;
     };
@@ -649,19 +665,12 @@ pub(super) fn abort_pending_update_after_cancel_failure(app: &mut AppState, reas
         // The capture did not stop, so Auto Shazam has continued running.
         app.resume_auto_shazam_after_update = false;
     }
-    let detail = match ui_language() {
-        UiLanguage::Japanese => {
-            format!("認識を停止できず、更新を開始できませんでした。{reason}")
-        }
-        UiLanguage::English => {
-            format!("Could not stop recognition before installing the update. {reason}")
-        }
-    };
+    log_internal_error("update.capture_stop_failed", None);
     set_update_status(
         app,
         UpdateStatus::Error,
         &pending.candidate.manifest.version,
-        &detail,
+        localized_ui_error(UiErrorText::UpdateStopCapture, ui_language()),
     );
     drop(pending);
     resume_auto_shazam_after_update(app);
@@ -760,9 +769,14 @@ fn launch_verified_update_installer(
         });
     match result {
         Ok(worker) => app.update_workers.push(worker),
-        Err(error) => {
+        Err(_error) => {
             app.update_operation_active = false;
-            set_update_status(app, UpdateStatus::Error, "", &error.to_string());
+            set_update_error(
+                app,
+                "",
+                "update.install_worker_start_failed",
+                UiErrorText::UpdateInstall,
+            );
             resume_auto_shazam_after_update(app);
         }
     }
@@ -787,8 +801,13 @@ pub(super) unsafe fn handle_update_install_completed(
             set_update_status(app, UpdateStatus::Available, &version, "");
             resume_auto_shazam_after_update(app);
         }
-        Err(error) => {
-            set_update_status(app, UpdateStatus::Error, &version, &error);
+        Err(_error) => {
+            set_update_error(
+                app,
+                &version,
+                "update.install_failed",
+                UiErrorText::UpdateInstall,
+            );
             resume_auto_shazam_after_update(app);
         }
     }

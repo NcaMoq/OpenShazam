@@ -27,7 +27,6 @@ use windows::Win32::{
 };
 
 const SCHEMA_VERSION: i64 = 1;
-const HISTORY_LIMIT: usize = 40;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,7 +105,10 @@ impl HistoryStore {
                     match command {
                         StoreCommand::Save(track) => {
                             if let Err(error) = save_history_entry(&mut connection, &track) {
-                                eprintln!("OpenShazam could not save recognition history: {error}");
+                                crate::windows_ui::internal_log::log_internal_failure(
+                                    "history.save_failed",
+                                    &error,
+                                );
                             }
                         }
                         StoreCommand::Shutdown => break,
@@ -140,9 +142,7 @@ impl HistoryStore {
 
     pub(crate) fn save(&self, track: PersistedTrack) {
         if self.sender.send(StoreCommand::Save(track)).is_err() {
-            eprintln!(
-                "OpenShazam history database worker is unavailable; this entry was not saved."
-            );
+            crate::windows_ui::internal_log::log_internal_error("history.worker_unavailable", None);
         }
     }
 }
@@ -448,12 +448,11 @@ fn load_history(connection: &Connection) -> Result<Vec<PersistedTrack>, String> 
             "SELECT recognized_at_utc_ms, title, artist, track_key, artwork_url,
                     hq_artwork_url, background_artwork_url, shazam_page_url, source
              FROM recognition_history
-             ORDER BY recognized_at_utc_ms DESC, id DESC
-             LIMIT ?1",
+             ORDER BY recognized_at_utc_ms DESC, id DESC",
         )
         .map_err(|error| format!("could not prepare history restore query: {error}"))?;
     let rows = statement
-        .query_map([HISTORY_LIMIT as i64], |row| {
+        .query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
@@ -525,17 +524,6 @@ fn save_history_entry(connection: &mut Connection, track: &PersistedTrack) -> Re
             ),
         )
         .map_err(|error| format!("could not write recognition history: {error}"))?;
-    transaction
-        .execute(
-            "DELETE FROM recognition_history
-             WHERE id NOT IN (
-                SELECT id FROM recognition_history
-                ORDER BY recognized_at_utc_ms DESC, id DESC
-                LIMIT ?1
-             )",
-            [HISTORY_LIMIT as i64],
-        )
-        .map_err(|error| format!("could not prune recognition history: {error}"))?;
     transaction
         .commit()
         .map_err(|error| format!("could not commit recognition history: {error}"))
@@ -807,10 +795,11 @@ mod tests {
     }
 
     #[test]
-    fn history_keeps_only_the_newest_forty_entries_in_newest_first_order() {
+    fn history_persists_more_than_popup_limit_in_newest_first_order() {
         let path = temporary_database_path();
         let mut connection = open_database(&path).expect("open the history database");
-        for index in 0..(HISTORY_LIMIT + 5) {
+        const SAVED_COUNT: usize = 65;
+        for index in 0..SAVED_COUNT {
             let track = PersistedTrack {
                 title: format!("Track {index:02}"),
                 artist: "OpenShazam test".to_owned(),
@@ -825,16 +814,16 @@ mod tests {
             save_history_entry(&mut connection, &track).expect("save a history row");
         }
 
-        let entries = load_history(&connection).expect("restore recent history");
+        let entries = load_history(&connection).expect("restore complete history");
 
-        assert_eq!(entries.len(), HISTORY_LIMIT);
+        assert_eq!(entries.len(), SAVED_COUNT);
         assert_eq!(
             entries.first().map(|entry| entry.title.as_str()),
-            Some("Track 44")
+            Some("Track 64")
         );
         assert_eq!(
             entries.last().map(|entry| entry.title.as_str()),
-            Some("Track 05")
+            Some("Track 00")
         );
         drop(connection);
         if let Some(directory) = path.parent() {

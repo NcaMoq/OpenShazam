@@ -1,31 +1,27 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-#[cfg(test)]
-use super::LayeredSurface;
-
 use super::{
     bgra_buffer_layout, composition_header_viewport_offset, composition_pixel_size,
-    create_scalar_transition, d2d_color, rect, result_overlay_child_offset,
-    ResultOverlayMotionAnimation, CONTENT_WIDTH, TOP_HEIGHT,
+    composition_texture_upload::upload_bgra, create_scalar_transition, native_icon_layout,
+    result_overlay_child_offset, ArrowEdge, CompositionImage, ResultOverlayMotionAnimation,
+    CONTENT_WIDTH, RESULT_CLOSE_ICON_PIXELS, TOP_HEIGHT,
 };
 use windows::{
     core::{Error, Interface, HSTRING},
     Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat},
     Win32::{
-        Foundation::{HMODULE, POINT, SIZE},
+        Foundation::{HMODULE, SIZE},
         Graphics::{
             Direct2D::{
-                Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U},
-                D2D1CreateDevice, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext,
-                D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
-                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                Common::D2D_SIZE_U, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
+                D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
             },
             Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 D3D11_SDK_VERSION,
             },
-            Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice},
+            Dxgi::IDXGIDevice,
         },
         System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorInterop},
     },
@@ -34,7 +30,7 @@ use windows::{
         CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual,
     },
 };
-use windows_numerics::{Matrix3x2, Vector2, Vector3};
+use windows_numerics::{Vector2, Vector3};
 // Copy a rectangular pixel range from a premultiplied DIB into a tight buffer.
 pub(super) fn copy_panel_pixels_into(
     source: &[u8],
@@ -110,7 +106,7 @@ pub(super) struct CompositionResultOverlay {
     _surface_brush: CompositionSurfaceBrush,
     pub(super) viewport: ContainerVisual,
     group: ContainerVisual,
-    bitmap: Option<ID2D1Bitmap1>,
+    close_icon: CompositionImage,
     size: D2D_SIZE_U,
     dpi: u32,
     pixels: Vec<u8>,
@@ -129,11 +125,24 @@ pub(super) fn overlay_surface_error(
 }
 
 impl CompositionResultOverlay {
+    /// Create a device context that shares the device used by this scene's
+    /// CompositionDrawingSurfaces. Resources created from it are valid in each
+    /// surface context returned by `ICompositionDrawingSurfaceInterop`.
+    pub(super) fn create_rendering_context(&self) -> windows::core::Result<ID2D1DeviceContext> {
+        // SAFETY: `_rendering_device` is owned by this live UI-STA overlay and
+        // the returned context remains on the same Composition graphics device.
+        unsafe {
+            self._rendering_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+        }
+    }
+
     /// # Safety
     /// `compositor` must remain a valid Composition interface usable on the
     /// current UI STA for the duration of surface and graphics-device creation.
     pub(super) unsafe fn new(
         compositor: &Compositor,
+        d2d_factory: &ID2D1Factory,
         dpi: u32,
         body_top: f32,
     ) -> windows::core::Result<Self> {
@@ -181,7 +190,12 @@ impl CompositionResultOverlay {
         // interface consistent with the requested drawing interface.
         // SAFETY: `dxgi_device` is a live interface returned by the device we
         // just created, and the default creation options are valid.
-        let rendering_device = unsafe { D2D1CreateDevice(&dxgi_device, None)? };
+        // Create the device through the renderer's factory. D2D1CreateDevice
+        // creates a separate factory internally, so geometries and drawing
+        // resources retained by Renderer would otherwise fail with
+        // D2DERR_WRONG_FACTORY during result/history snapshot rasterization.
+        let d2d_factory1: ID2D1Factory1 = d2d_factory.cast()?;
+        let rendering_device = unsafe { d2d_factory1.CreateDevice(&dxgi_device)? };
         let compositor_interop: ICompositorInterop = compositor.cast()?;
         // SAFETY: Both COM interfaces are live and are used on this UI STA.
         let graphics_device =
@@ -217,6 +231,18 @@ impl CompositionResultOverlay {
         })?;
         group.SetOpacity(0.0)?;
         group.SetBorderMode(CompositionBorderMode::Soft)?;
+        let mut close_icon = unsafe {
+            CompositionImage::new(
+                compositor,
+                &graphics_device,
+                &RESULT_CLOSE_ICON_PIXELS,
+                24,
+                24,
+                12.0,
+                12.0,
+            )?
+        };
+        close_icon.set_visible(true)?;
         let sprite = compositor.CreateSpriteVisual()?;
         sprite.SetSize(Vector2 {
             X: CONTENT_WIDTH as f32,
@@ -224,6 +250,7 @@ impl CompositionResultOverlay {
         })?;
         sprite.SetBrush(&surface_brush)?;
         group.Children()?.InsertAtTop(&sprite)?;
+        group.Children()?.InsertAtTop(close_icon.visual())?;
         viewport.Children()?.InsertAtTop(&group)?;
         viewport.SetOffset(composition_header_viewport_offset(dpi, body_top))?;
 
@@ -235,7 +262,7 @@ impl CompositionResultOverlay {
             _surface_brush: surface_brush,
             viewport,
             group,
-            bitmap: None,
+            close_icon,
             size,
             dpi,
             pixels: Vec::new(),
@@ -261,7 +288,6 @@ impl CompositionResultOverlay {
         .map_err(|error| overlay_surface_error("Resize", error))?;
         self.size = size;
         self.dpi = dpi;
-        self.bitmap = None;
         self.pixels.clear();
         self.scratch.clear();
         self.has_contents = false;
@@ -273,35 +299,9 @@ impl CompositionResultOverlay {
             .SetOffset(composition_header_viewport_offset(dpi, body_top))
     }
 
-    #[cfg(test)]
-    /// # Safety
-    /// The source and this overlay's Composition surface must remain live on
-    /// the UI STA while the pixel copy is performed.
-    pub(super) unsafe fn update_from_layered(
-        &mut self,
-        source: &LayeredSurface,
-        capture_top: f32,
-        body_top: f32,
-        dpi: u32,
-    ) -> windows::core::Result<()> {
-        // SAFETY: The caller upholds this overlay's UI-STA surface contract.
-        unsafe { self.resize(dpi)? };
-        self.set_viewport(dpi, body_top)?;
-        let source_bytes = source.pixel_bytes();
-        let capture_top_px = (capture_top * self.dpi as f32 / 96.0).round() as i32;
-        copy_panel_pixels_into(
-            source_bytes,
-            source.size.width,
-            source.size.height,
-            capture_top_px,
-            self.size.width,
-            self.size.height,
-            &mut self.scratch,
-        )?;
-
-        // SAFETY: Scratch contains the checked panel region and the owned
-        // surface is used from its creating STA.
-        unsafe { self.refresh_surface_from_scratch() }
+    pub(super) fn set_close_icon_position(&self, edge: ArrowEdge) -> windows::core::Result<()> {
+        let [left, top, _, _] = native_icon_layout(0.0, edge).result_close_visual;
+        self.close_icon.set_position(left, top)
     }
 
     /// # Safety
@@ -354,7 +354,7 @@ impl CompositionResultOverlay {
     /// must remain stable through the synchronous drawing calls.
     unsafe fn refresh_surface_from_scratch(&mut self) -> windows::core::Result<()> {
         if !self.has_contents || self.scratch != self.pixels {
-            let (row_stride, expected_len) = bgra_buffer_layout(self.size.width, self.size.height)
+            let (_, expected_len) = bgra_buffer_layout(self.size.width, self.size.height)
                 .ok_or_else(|| {
                     overlay_surface_error("UpdatePixels", invalid_bgra_buffer_dimensions())
                 })?;
@@ -364,80 +364,18 @@ impl CompositionResultOverlay {
                     invalid_bgra_buffer_dimensions(),
                 ));
             }
-            let mut offset = POINT::default();
-            // SAFETY: This overlay owns the live surface and accesses it only
-            // on the UI STA where its interop interface was created.
-            let context = unsafe {
-                self.surface_interop
-                    .BeginDraw::<ID2D1DeviceContext>(None, &mut offset)
+            // SAFETY: Scratch is an exact, owned BGRA buffer. The uploader
+            // writes the matching Composition surface texture and pairs its
+            // BeginDraw/EndDraw calls.
+            unsafe {
+                upload_bgra(
+                    &self.surface_interop,
+                    &self.scratch,
+                    self.size.width,
+                    self.size.height,
+                    "Result.Upload",
+                )?;
             }
-            .map_err(|error| overlay_surface_error("BeginDraw", error))?;
-            let bitmap_was_cached = self.bitmap.is_some();
-            let draw_result = (|| -> windows::core::Result<()> {
-                // SAFETY: `context` came from BeginDraw above. Scratch has an
-                // exact validated BGRA length and remains unchanged until the
-                // synchronous Direct2D copy completes.
-                unsafe {
-                    context.SetDpi(96.0, 96.0);
-                    context.SetTransform(&Matrix3x2 {
-                        M11: 1.0,
-                        M22: 1.0,
-                        M31: offset.x as f32,
-                        M32: offset.y as f32,
-                        ..Default::default()
-                    });
-                    let bitmap = if let Some(bitmap) = self.bitmap.as_ref() {
-                        bitmap.clone()
-                    } else {
-                        let properties = D2D1_BITMAP_PROPERTIES1 {
-                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                            },
-                            dpiX: 96.0,
-                            dpiY: 96.0,
-                            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                            colorContext: std::mem::ManuallyDrop::new(None),
-                        };
-                        let bitmap = context
-                            .CreateBitmap(
-                                self.size,
-                                Some(self.scratch.as_ptr().cast()),
-                                row_stride,
-                                &properties,
-                            )
-                            .map_err(|error| overlay_surface_error("CreateBitmap", error))?;
-                        self.bitmap = Some(bitmap.clone());
-                        bitmap
-                    };
-                    // A cached bitmap can survive a failed first draw while
-                    // `has_contents` is still false. Refresh every reused
-                    // bitmap so the next track cannot display stale pixels.
-                    if bitmap_was_cached {
-                        bitmap
-                            .CopyFromMemory(None, self.scratch.as_ptr().cast(), row_stride)
-                            .map_err(|error| overlay_surface_error("CopyFromMemory", error))?;
-                    }
-                    let transparent = d2d_color(0, 0, 0, 0.0);
-                    context.Clear(Some(&transparent));
-                    let destination =
-                        rect(0.0, 0.0, self.size.width as f32, self.size.height as f32);
-                    context.DrawBitmap(
-                        &bitmap,
-                        Some(&destination),
-                        1.0,
-                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                        None,
-                        None,
-                    );
-                    Ok(())
-                }
-            })();
-            // SAFETY: Pair with the successful BeginDraw above even when the
-            // rendering closure returned an error.
-            let end_result = unsafe { self.surface_interop.EndDraw() };
-            draw_result?;
-            end_result.map_err(|error| overlay_surface_error("EndDraw", error))?;
             std::mem::swap(&mut self.pixels, &mut self.scratch);
             self.has_contents = true;
         }

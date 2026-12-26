@@ -237,8 +237,7 @@ pub(super) fn history_transition_requires_d2d_frame(
             } else {
                 Duration::ZERO
             };
-        now.saturating_duration_since(transition.started_at) < frame_deadline
-            && (!composition_ready || first_insert)
+        now.saturating_duration_since(transition.started_at) < frame_deadline && !composition_ready
     })
 }
 

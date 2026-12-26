@@ -14,8 +14,12 @@ $compositionTests = @(
     'composition_auto_shadow_uses_button_viewport_for_336pt_mask'
     'composition_inner_ripple_group_accepts_the_inverse_circle_clip'
     'composition_result_overlay_uploads_pixels_and_resizes_at_fractional_dpi'
+    'composition_surface_popup_union_keeps_antialiased_alpha_edges'
+    'composition_base_frame_attaches_to_no_redirection_window'
+    'composition_scene_background_tracks_theme_clip_and_fractional_dpi'
     'composition_history_overlays_capture_insert_and_scroll_surfaces'
     'composition_status_text_renders_transitions_and_resizes_at_fractional_dpi'
+    'composition_gpu_raster_target_preserves_pixels_and_antialiases_text_at_fractional_dpi'
 )
 
 $uiSourceRoot = Join-Path $repoRoot 'apps\openshazam\src'
@@ -28,7 +32,8 @@ $uiSource = ($uiSourceFiles | ForEach-Object {
 }) -join [Environment]::NewLine
 $ignoredNativeTests = @(
     [regex]::Matches($uiSource, '(?ms)#\[test\]\s*#\[ignore[^\]]*\]\s*fn\s+(?<name>[A-Za-z_]\w*)\s*\(') |
-        ForEach-Object { $_.Groups['name'].Value }
+        ForEach-Object { $_.Groups['name'].Value } |
+        Where-Object { $_.StartsWith('composition_', [StringComparison]::Ordinal) }
 )
 $uncoveredTests = @($ignoredNativeTests | Where-Object { $compositionTests -notcontains $_ })
 $unknownTests = @($compositionTests | Where-Object { $ignoredNativeTests -notcontains $_ })
@@ -49,7 +54,7 @@ try {
         $ErrorActionPreference = 'Continue'
         try {
             $cargoOutput = @(
-                & cargo +1.85.0 test --locked -p openshazam --bin openshazam $testFilter -- --ignored --exact --test-threads=1 2>&1
+                & cargo +1.89.0 test --locked -p openshazam --bin openshazam $testFilter -- --ignored --exact --test-threads=1 2>&1
             )
             $cargoExitCode = $LASTEXITCODE
         }

@@ -2,7 +2,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use super::preferences::{save_global_shortcut, GlobalShortcut};
-use super::{AppState, GLOBAL_SHORTCUT_ID_PRIMARY, GLOBAL_SHORTCUT_ID_SECONDARY};
+use super::{
+    internal_log::log_internal_error, set_internal_ui_error, AppState, UiErrorText,
+    GLOBAL_SHORTCUT_ID_PRIMARY, GLOBAL_SHORTCUT_ID_SECONDARY,
+};
 use windows::Win32::{
     Foundation::{HWND, LRESULT},
     Graphics::Gdi::InvalidateRect,
@@ -111,9 +114,12 @@ pub(super) unsafe fn update_global_shortcut_after_wndproc(
     match update_global_shortcut(app, GlobalShortcut { modifiers, key }) {
         Ok(()) => LRESULT(1),
         Err(error) => {
-            app.message = Some(format!(
-                "Windows could not register this shortcut (error {error})."
-            ));
+            set_internal_ui_error(
+                app,
+                "ui.shortcut_registration_failed",
+                Some(error),
+                UiErrorText::Shortcut,
+            );
             if app.visible {
                 // SAFETY: The main HWND is owned by the live AppState being
                 // handled synchronously on its UI thread.
@@ -138,7 +144,7 @@ pub(super) unsafe fn set_global_shortcut_capture_after_wndproc(
     match set_global_shortcut_capture(app, suspended) {
         Ok(()) => LRESULT(1),
         Err(error) => {
-            eprintln!("Could not update global shortcut capture state (error {error}).");
+            log_internal_error("ui.shortcut_capture_update_failed", Some(error));
             LRESULT(0)
         }
     }

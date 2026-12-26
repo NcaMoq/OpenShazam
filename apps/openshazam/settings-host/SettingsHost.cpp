@@ -30,6 +30,19 @@ struct OpenShazamHistoryItem
     wchar_t const* pageUrl;
 };
 
+struct OpenShazamHistoryDiagnostics
+{
+    size_t snapshotCount;
+    size_t renderedCount;
+    int32_t selectedPage;
+    int32_t historyVisible;
+    int32_t refreshError;
+    double historyViewerWidth;
+    double historyViewerHeight;
+    double historyItemsWidth;
+    double historyItemsHeight;
+};
+
 static_assert(std::is_standard_layout_v<OpenShazamHistoryItem>);
 static_assert(offsetof(OpenShazamHistoryItem, title) == 0);
 static_assert(offsetof(OpenShazamHistoryItem, artist) == sizeof(void*));
@@ -164,7 +177,7 @@ namespace
         if (status == ERROR_FILE_NOT_FOUND) return false;
         if (status != ERROR_SUCCESS) ThrowRegistryError(status, "RegQueryValueExW failed");
         if (type != REG_SZ || byteCount < sizeof(wchar_t) || byteCount % sizeof(wchar_t) != 0)
-            throw std::runtime_error("The Shazam startup entry is not a valid REG_SZ value.");
+            throw std::runtime_error("The OpenShazam startup entry is not a valid REG_SZ value.");
 
         std::vector<wchar_t> value(byteCount / sizeof(wchar_t), L'\0');
         status = ::RegQueryValueExW(key.value, kStartupRunValue, nullptr, &type,
@@ -172,11 +185,11 @@ namespace
         if (status != ERROR_SUCCESS) ThrowRegistryError(status, "RegQueryValueExW failed");
         if (value.empty() || value.back() != L'\0' ||
             std::find(value.begin(), value.end() - 1, L'\0') != value.end() - 1)
-            throw std::runtime_error("The Shazam startup entry has malformed quoting or termination.");
+            throw std::runtime_error("The OpenShazam startup entry has malformed quoting or termination.");
         const std::wstring actual(value.begin(), value.end() - 1);
         const std::wstring expected = StartupCommand();
         if (::CompareStringOrdinal(actual.c_str(), -1, expected.c_str(), -1, TRUE) != CSTR_EQUAL)
-            throw std::runtime_error("The Shazam startup entry does not match this installation.");
+            throw std::runtime_error("The OpenShazam startup entry does not match this installation.");
         return true;
     }
 
@@ -229,7 +242,7 @@ namespace
         if (enable)
         {
             if (StartupDisabledInWindows())
-                throw std::runtime_error("Windows has disabled Shazam in Startup apps.");
+                throw std::runtime_error("Windows has disabled OpenShazam in Startup apps.");
             if (HasMatchingRunStartupValue()) return;
             DWORD disposition = 0;
             status = ::RegCreateKeyExW(HKEY_CURRENT_USER, kStartupRunKey, 0, nullptr,
@@ -375,6 +388,9 @@ namespace
         controls::NavigationViewItem historyNavigationItem{ nullptr };
         winrt::Microsoft::UI::Windowing::AppWindowTitleBar appWindowTitleBar{ nullptr };
         std::vector<HistoryRow> historySnapshot;
+        size_t historyRenderedCount{ 0 };
+        int32_t historyRefreshError{ S_OK };
+        int32_t selectedPage{ 0 };
         controls::Border startupCard{ nullptr };
         controls::Border appearanceCard{ nullptr };
         controls::Border languageCard{ nullptr };
@@ -538,6 +554,8 @@ namespace
         try
         {
             state->historyItems.Children().Clear();
+            state->historyRenderedCount = 0;
+            state->historyRefreshError = S_OK;
             const auto count = state->historySnapshot.size();
             state->historyEmpty.Visibility(count == 0
                 ? x::Visibility::Visible : x::Visibility::Collapsed);
@@ -636,11 +654,19 @@ namespace
                 {
                     state->historyItems.Children().Append(card);
                 }
+                ++state->historyRenderedCount;
 
             }
         }
+        catch (winrt::hresult_error const& error)
+        {
+            state->historyRefreshError = error.code().value;
+            // Keep the Settings host responsive even if a history row cannot
+            // be materialized while the WinUI island is changing state.
+        }
         catch (...)
         {
+            state->historyRefreshError = E_FAIL;
             // Keep the Settings host responsive even if a history row cannot
             // be materialized while the WinUI island is changing state.
         }
@@ -656,7 +682,6 @@ namespace
         {
             state->historySnapshot.clear();
             if (!items) count = 0;
-            count = (std::min)(count, size_t{100});
             state->historySnapshot.reserve(count);
             for (size_t index = 0; index < count; ++index)
             {
@@ -830,8 +855,8 @@ namespace
             if (state->startupDescription)
             {
                 const auto text = Localized(
-                    L"Start Shazam every time Windows starts",
-                    L"Windows\u3092\u8D77\u52D5\u3059\u308B\u305F\u3073\u306BShazam\u30A2\u30D7\u30EA\u3082\u8D77\u52D5");
+                    L"Start OpenShazam every time Windows starts",
+                    L"Windows\u3092\u8D77\u52D5\u3059\u308B\u305F\u3073\u306BOpenShazam\u3092\u8D77\u52D5");
                 state->startupDescription.Text(text);
                 automation::AutomationProperties::SetName(state->startupDescription, text);
             }
@@ -985,25 +1010,9 @@ namespace
                         ? winrt::Microsoft::UI::Windowing::TitleBarTheme::Dark
                         : winrt::Microsoft::UI::Windowing::TitleBarTheme::Light);
                 state->appWindowTitleBar.PreferredTheme(titleBarTheme);
-                // With content extended into the title bar, keep the caption
-                // button backgrounds clear at rest and give their glyphs an
-                // explicit theme-appropriate contrast in both focus states.
-                const bool dark = mode == kAppearanceDark ||
-                    (mode == kAppearanceSystem && state->shellRoot &&
-                        state->shellRoot.ActualTheme() == x::ElementTheme::Dark);
-                auto colorReference = [](winrt::Windows::UI::Color color) {
-                    return winrt::box_value(color)
-                        .as<winrt::Windows::Foundation::IReference<winrt::Windows::UI::Color>>();
-                };
-                const auto clear = colorReference({ 0, 0, 0, 0 });
-                state->appWindowTitleBar.ButtonBackgroundColor(clear);
-                state->appWindowTitleBar.ButtonInactiveBackgroundColor(clear);
-                state->appWindowTitleBar.ButtonForegroundColor(colorReference(
-                    dark ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
-                         : winrt::Windows::UI::Color{ 255, 24, 24, 24 }));
-                state->appWindowTitleBar.ButtonInactiveForegroundColor(colorReference(
-                    dark ? winrt::Windows::UI::Color{ 255, 160, 160, 160 }
-                         : winrt::Windows::UI::Color{ 255, 120, 120, 120 }));
+                // Keep the system caption controls under Windows' default
+                // rendering. The settings page only selects the title-bar
+                // theme; it does not override caption-button colors.
             }
             catch (...)
             {
@@ -1114,8 +1123,8 @@ namespace
             controls::InfoBarSeverity::Informational,
             Localized(L"Start on sign-in is off in Windows", L"Windows \u5074\u3067\u81ea\u52d5\u8d77\u52d5\u304c\u30aa\u30d5\u3067\u3059"),
             Localized(
-                L"Windows has disabled startup for Shazam. Change it in Windows Startup settings.",
-                L"Windows \u5074\u3067 Shazam \u306e\u81ea\u52d5\u8d77\u52d5\u304c\u7121\u52b9\u3067\u3059\u3002Windows \u306e\u30b9\u30bf\u30fc\u30c8\u30a2\u30c3\u30d7\u8a2d\u5b9a\u304b\u3089\u5909\u66f4\u3057\u3066\u304f\u3060\u3055\u3044."));
+                L"Windows has disabled startup for OpenShazam. Change it in Windows Startup settings.",
+                L"Windows \u5074\u3067 OpenShazam \u306e\u81ea\u52d5\u8d77\u52d5\u304c\u7121\u52b9\u3067\u3059\u3002Windows \u306e\u30b9\u30bf\u30fc\u30c8\u30a2\u30c3\u30d7\u8a2d\u5b9a\u304b\u3089\u5909\u66f4\u3057\u3066\u304f\u3060\u3055\u3044."));
 
     }
 
@@ -1339,8 +1348,8 @@ namespace
             controls::TextBlock startupDescription;
             state->startupDescription = startupDescription;
             auto startupDescriptionText = Localized(
-                L"Start Shazam every time Windows starts",
-                L"Windowsを起動するたびにShazamアプリも起動");
+                L"Start OpenShazam every time Windows starts",
+                L"Windowsを起動するたびにOpenShazamを起動");
             startupDescription.Text(startupDescriptionText);
             startupDescription.FontSize(12.0);
             startupDescription.TextWrapping(x::TextWrapping::Wrap);
@@ -2084,11 +2093,17 @@ namespace
                     ? winrt::unbox_value_or<int32_t>(selected.Tag(), 0)
                     : 0;
                 const bool showHistory = !showSettings && page == 1;
+                state->selectedPage = page;
                 state->settingsViewer.Visibility(showHistory
                     ? x::Visibility::Collapsed : x::Visibility::Visible);
                 state->historyViewer.Visibility(showHistory
                     ? x::Visibility::Visible : x::Visibility::Collapsed);
-                if (showHistory) RefreshHistoryNoThrow(state);
+                if (showHistory)
+                {
+                    RefreshHistoryNoThrow(state);
+                    state->historyViewer.UpdateLayout();
+                    state->historyItems.UpdateLayout();
+                }
             });
             state->navigation.BackRequested([weak](auto const&, auto const&) {
                 if (auto state = weak.lock(); state && state->alive)
@@ -2326,6 +2341,35 @@ extern "C" __declspec(dllexport) wchar_t const* __stdcall
 OpenShazamSettingsGetLastFailureStage() noexcept
 {
     return g_settingsFailureStage;
+}
+
+extern "C" __declspec(dllexport) void __stdcall
+OpenShazamSettingsGetHistoryDiagnostics(OpenShazamHistoryDiagnostics* diagnostics) noexcept
+{
+    if (!diagnostics) return;
+    auto state = g_settings ? g_settings->state : nullptr;
+    diagnostics->snapshotCount = state ? state->historySnapshot.size() : 0;
+    diagnostics->renderedCount = state ? state->historyRenderedCount : 0;
+    diagnostics->selectedPage = state ? state->selectedPage : 0;
+    diagnostics->refreshError = state ? state->historyRefreshError : E_FAIL;
+    diagnostics->historyVisible = 0;
+    diagnostics->historyViewerWidth = 0.0;
+    diagnostics->historyViewerHeight = 0.0;
+    diagnostics->historyItemsWidth = 0.0;
+    diagnostics->historyItemsHeight = 0.0;
+    try
+    {
+        if (state)
+        {
+            diagnostics->historyVisible =
+                state->historyViewer.Visibility() == x::Visibility::Visible ? 1 : 0;
+            diagnostics->historyViewerWidth = state->historyViewer.ActualWidth();
+            diagnostics->historyViewerHeight = state->historyViewer.ActualHeight();
+            diagnostics->historyItemsWidth = state->historyItems.ActualWidth();
+            diagnostics->historyItemsHeight = state->historyItems.ActualHeight();
+        }
+    }
+    catch (...) { diagnostics->refreshError = E_FAIL; }
 }
 
 extern "C" __declspec(dllexport) void __stdcall OpenShazamSettingsSetHistory(

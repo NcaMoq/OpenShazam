@@ -18,10 +18,11 @@ use super::{
     resolve_track_page_url, AppState, HISTORY_HEIGHT, HISTORY_ROW_PITCH,
 };
 
+pub(super) const POPUP_HISTORY_LIMIT: usize = 40;
+
 pub(super) fn restore_history_tracks(entries: Vec<PersistedTrack>) -> Vec<Track> {
     entries
         .into_iter()
-        .take(40)
         .enumerate()
         .map(|(index, entry)| {
             let _source = entry.source;
@@ -43,6 +44,14 @@ pub(super) fn restore_history_tracks(entries: Vec<PersistedTrack>) -> Vec<Track>
                     .and_then(ValidatedWebTrackUrl::from_url),
             }
         })
+        .collect()
+}
+
+pub(super) fn popup_history_tracks(all_history: &[Track]) -> Vec<Track> {
+    all_history
+        .iter()
+        .take(POPUP_HISTORY_LIMIT)
+        .cloned()
         .collect()
 }
 
@@ -85,7 +94,7 @@ pub(super) fn update_settings_history(app: &AppState) {
     };
 
     let strings: Vec<[Vec<u16>; 4]> = app
-        .history
+        .all_history
         .iter()
         .map(|track| {
             [

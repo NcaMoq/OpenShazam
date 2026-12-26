@@ -1,9 +1,12 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(test)]
+use super::overlay_surface_error;
 use super::{
-    bgra_buffer_layout, composition_history_viewport_offset, d2d_color, history_scroll_easing,
-    history_scroll_offset_at, overlay_surface_error, rect, remaining_cubic_easing,
-    HistoryScrollAnimation, CONTENT_WIDTH, HISTORY_HEIGHT, HISTORY_SCROLL_TRANSITION,
+    bgra_buffer_layout, composition_history_viewport_offset,
+    composition_texture_upload::upload_bgra, history_scroll_easing, history_scroll_offset_at,
+    remaining_cubic_easing, HistoryScrollAnimation, CONTENT_WIDTH, HISTORY_HEIGHT,
+    HISTORY_SCROLL_TRANSITION,
 };
 use std::time::Instant;
 use windows::{
@@ -11,15 +14,7 @@ use windows::{
     Foundation::TimeSpan,
     Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat},
     Win32::{
-        Foundation::POINT,
-        Graphics::{
-            Direct2D::{
-                Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U},
-                ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
-                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            },
-            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-        },
+        Graphics::Direct2D::Common::D2D_SIZE_U,
         System::WinRT::Composition::ICompositionDrawingSurfaceInterop,
     },
     UI::Composition::{
@@ -28,12 +23,12 @@ use windows::{
         ContainerVisual, SpriteVisual,
     },
 };
-use windows_numerics::{Matrix3x2, Vector2, Vector3};
+use windows_numerics::{Vector2, Vector3};
 
-/// A per-scroll snapshot is small enough for a regular Composition drawing
-/// surface. Direct2D rasterizes the visible span once, then the compositor
-/// moves one sprite at display refresh rate. This avoids the missing tile and
-/// per-row alignment issues seen with virtual drawing surfaces.
+/// A bounded history viewport snapshot is hosted on a Composition drawing
+/// surface. The surface remains the visible list at rest and during wheel
+/// scrolling; Composition moves the needed span at display refresh rate.
+/// This avoids missing tiles and per-row alignment drift from virtual surfaces.
 pub(super) struct CompositionHistoryScrollOverlay {
     viewport: ContainerVisual,
     group: ContainerVisual,
@@ -41,6 +36,8 @@ pub(super) struct CompositionHistoryScrollOverlay {
     surface: Option<CompositionDrawingSurface>,
     interop: Option<ICompositionDrawingSurfaceInterop>,
     brush: Option<CompositionSurfaceBrush>,
+    surface_size: Option<D2D_SIZE_U>,
+    last_pixels: Vec<u8>,
     active_started_at: Option<Instant>,
     visible: bool,
 }
@@ -85,6 +82,8 @@ impl CompositionHistoryScrollOverlay {
             surface: None,
             interop: None,
             brush: None,
+            surface_size: None,
+            last_pixels: Vec::new(),
             active_started_at: None,
             visible: false,
         })
@@ -95,7 +94,7 @@ impl CompositionHistoryScrollOverlay {
     }
 
     pub(super) fn active(&self) -> bool {
-        self.visible && self.active_started_at.is_some()
+        self.visible
     }
 
     pub(super) fn matches(&self, started_at: Instant) -> bool {
@@ -123,86 +122,7 @@ impl CompositionHistoryScrollOverlay {
         animation: HistoryScrollAnimation,
         now: Instant,
     ) -> windows::core::Result<()> {
-        let (row_stride, expected) =
-            bgra_buffer_layout(size.width, size.height).ok_or_else(|| {
-                Error::new(
-                    windows::core::HRESULT(0x8007_0057u32 as i32),
-                    "The history scroll snapshot dimensions are invalid or too large",
-                )
-            })?;
-        if pixels.len() != expected {
-            return Err(Error::new(
-                windows::core::HRESULT(0x80070057_u32 as i32),
-                "The history scroll snapshot has an unexpected pixel buffer size",
-            ));
-        }
-
-        let surface = graphics_device.CreateDrawingSurface(
-            windows::Foundation::Size {
-                Width: size.width as f32,
-                Height: size.height as f32,
-            },
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            DirectXAlphaMode::Premultiplied,
-        )?;
-        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
-        let brush = compositor.CreateSurfaceBrushWithSurface(&surface)?;
-        brush.SetStretch(CompositionStretch::Fill)?;
-        brush.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
-
-        let mut offset = POINT::default();
-        // SAFETY: The drawing surface and its interop interface were created
-        // for this UI-STA operation and remain live through the matching EndDraw.
-        let context = unsafe { interop.BeginDraw::<ID2D1DeviceContext>(None, &mut offset) }
-            .map_err(|error| overlay_surface_error("HistoryScrollSnapshot.BeginDraw", error))?;
-        let draw_result = (|| -> windows::core::Result<()> {
-            // SAFETY: `BeginDraw` returned the live drawing context for this
-            // UI-STA surface. `pixels` has a checked exact BGRA length and its
-            // pointer is consumed synchronously by CreateBitmap.
-            unsafe {
-                context.SetDpi(96.0, 96.0);
-                context.SetTransform(&Matrix3x2 {
-                    M11: 1.0,
-                    M22: 1.0,
-                    M31: offset.x as f32,
-                    M32: offset.y as f32,
-                    ..Default::default()
-                });
-                let properties = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                    colorContext: std::mem::ManuallyDrop::new(None),
-                };
-                let bitmap = context.CreateBitmap(
-                    size,
-                    Some(pixels.as_ptr().cast()),
-                    row_stride,
-                    &properties,
-                )?;
-                context.Clear(Some(&d2d_color(0, 0, 0, 0.0)));
-                let destination = rect(0.0, 0.0, size.width as f32, size.height as f32);
-                context.DrawBitmap(
-                    &bitmap,
-                    Some(&destination),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                    None,
-                    None,
-                );
-                Ok(())
-            }
-        })();
-        // SAFETY: This pairs with the successful BeginDraw above on the same
-        // live interop surface, regardless of whether drawing itself failed.
-        let end_result = unsafe { interop.EndDraw() };
-        draw_result?;
-        end_result
-            .map_err(|error| overlay_surface_error("HistoryScrollSnapshot.EndDraw", error))?;
+        unsafe { self.upload_snapshot(compositor, graphics_device, pixels, size, true)? };
 
         self.group.StopAnimation(&HSTRING::from("Offset.Y"))?;
         self.group.SetSize(Vector2 {
@@ -213,11 +133,6 @@ impl CompositionHistoryScrollOverlay {
             X: CONTENT_WIDTH as f32,
             Y: content_height,
         })?;
-        self.sprite.SetBrush(&brush)?;
-        self.surface = Some(surface);
-        self.interop = Some(interop);
-        self.brush = Some(brush);
-
         let current_offset = history_scroll_offset_at(animation, now).0;
         let initial_y = origin_offset - current_offset;
         let target_y = origin_offset - animation.to_offset;
@@ -262,6 +177,122 @@ impl CompositionHistoryScrollOverlay {
                 .StartAnimation(&HSTRING::from("Offset.Y"), &keyframe)?;
         }
         self.active_started_at = Some(animation.started_at);
+        self.visible = true;
+        Ok(())
+    }
+
+    /// Upload a viewport snapshot through the same path used for scroll frames.
+    ///
+    /// # Safety
+    /// Must be called on the UI STA that owns `compositor` and
+    /// `graphics_device`; `pixels` must remain readable through the upload.
+    #[cfg(test)]
+    pub(super) unsafe fn upload_static_snapshot(
+        &mut self,
+        compositor: &Compositor,
+        graphics_device: &CompositionGraphicsDevice,
+        pixels: &[u8],
+        size: D2D_SIZE_U,
+        body_top: f32,
+        dpi: u32,
+    ) -> windows::core::Result<()> {
+        unsafe { self.upload_snapshot(compositor, graphics_device, pixels, size, false)? };
+        self.set_viewport(dpi, body_top)?;
+        self.group
+            .StopAnimation(&HSTRING::from("Offset.Y"))
+            .map_err(|error| overlay_surface_error("HistoryScroll.StopStaticAnimation", error))?;
+        self.group.SetSize(Vector2 {
+            X: CONTENT_WIDTH as f32,
+            Y: HISTORY_HEIGHT as f32,
+        })?;
+        self.sprite.SetSize(Vector2 {
+            X: CONTENT_WIDTH as f32,
+            Y: HISTORY_HEIGHT as f32,
+        })?;
+        self.group.SetOffset(Vector3::default())?;
+        self.group.SetOpacity(1.0)?;
+        self.viewport.SetOpacity(1.0)?;
+        self.active_started_at = None;
+        self.visible = true;
+        Ok(())
+    }
+
+    /// # Safety
+    /// The caller must use the Composition STA that owns this surface.
+    unsafe fn upload_snapshot(
+        &mut self,
+        compositor: &Compositor,
+        graphics_device: &CompositionGraphicsDevice,
+        pixels: &[u8],
+        size: D2D_SIZE_U,
+        force_upload: bool,
+    ) -> windows::core::Result<()> {
+        let (_, expected) = bgra_buffer_layout(size.width, size.height).ok_or_else(|| {
+            Error::new(
+                windows::core::HRESULT(0x8007_0057u32 as i32),
+                "The history snapshot dimensions are invalid or too large",
+            )
+        })?;
+        if pixels.len() != expected {
+            return Err(Error::new(
+                windows::core::HRESULT(0x80070057_u32 as i32),
+                "The history snapshot has an unexpected pixel buffer size",
+            ));
+        }
+        let surface_matches = self
+            .surface_size
+            .is_some_and(|existing| existing.width == size.width && existing.height == size.height);
+        let (surface, interop, brush) = if surface_matches {
+            (
+                self.surface
+                    .as_ref()
+                    .expect("surface size tracks its surface")
+                    .clone(),
+                self.interop
+                    .as_ref()
+                    .expect("surface size tracks its interop")
+                    .clone(),
+                self.brush
+                    .as_ref()
+                    .expect("surface size tracks its brush")
+                    .clone(),
+            )
+        } else {
+            let surface = graphics_device.CreateDrawingSurface(
+                windows::Foundation::Size {
+                    Width: size.width as f32,
+                    Height: size.height as f32,
+                },
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                DirectXAlphaMode::Premultiplied,
+            )?;
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+            let brush = compositor.CreateSurfaceBrushWithSurface(&surface)?;
+            brush.SetStretch(CompositionStretch::Fill)?;
+            brush.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
+            (surface, interop, brush)
+        };
+        let content_changed = force_upload || self.last_pixels != pixels || !surface_matches;
+        if content_changed {
+            // SAFETY: `pixels` is a complete checked BGRA image. The shared
+            // uploader writes it without resampling and handles surface offsets.
+            unsafe {
+                upload_bgra(
+                    &interop,
+                    pixels,
+                    size.width,
+                    size.height,
+                    "HistoryScrollSnapshot.Upload",
+                )?;
+            }
+            self.last_pixels.clear();
+            self.last_pixels.extend_from_slice(pixels);
+        }
+        self.sprite.SetBrush(&brush)?;
+        self.surface = Some(surface);
+        self.interop = Some(interop);
+        self.brush = Some(brush);
+        self.surface_size = Some(size);
         Ok(())
     }
 

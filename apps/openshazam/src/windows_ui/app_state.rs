@@ -41,6 +41,7 @@ pub(super) struct RecognitionSessionUi {
     pub(super) cancel_command_id: Option<CommandId>,
     pub(super) last_sequence: u64,
     pub(super) result_presented: bool,
+    pub(super) pending_terminal_error: Option<openshazam_controller::RecognitionErrorKind>,
 }
 
 pub(super) struct AppState {
@@ -75,6 +76,9 @@ pub(super) struct AppState {
     pub(super) theme_changed_token: Option<i64>,
     pub(super) system_foreground: Color,
     pub(super) phase: MainPhase,
+    /// Complete saved history for the Settings history page.
+    pub(super) all_history: Vec<Track>,
+    /// The popup keeps only the newest `POPUP_HISTORY_LIMIT` tracks.
     pub(super) history: Vec<Track>,
     pub(super) history_transition: Option<HistoryMutationTransition>,
     pub(super) history_composition_ready: bool,

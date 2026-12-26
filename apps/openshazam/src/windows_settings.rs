@@ -71,13 +71,13 @@ impl SettingsHost {
             .join("Microsoft.WindowsAppRuntime.Bootstrap.dll");
         if !path.is_file() {
             return Err("WinUI 3 Settings component is missing. \
-                 Build and bundle SettingsHost.vcxproj alongside openshazam.exe."
+                 Build and bundle SettingsHost.vcxproj alongside OpenShazam.exe."
                 .to_owned());
         }
         if !bootstrap_path.is_file() {
             return Err(
                 "Windows App SDK bootstrapper is missing. \
-                 Build and bundle Microsoft.WindowsAppRuntime.Bootstrap.dll alongside openshazam.exe."
+                 Build and bundle Microsoft.WindowsAppRuntime.Bootstrap.dll alongside OpenShazam.exe."
                     .to_owned(),
             );
         }
