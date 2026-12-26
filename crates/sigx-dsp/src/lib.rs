@@ -1,12 +1,10 @@
-//! Dependency-free DSP stages for an independent SigX research implementation.
+//! Dependency-free DSP stages for OpenShazam's SigX implementation.
 //!
 //! This crate contains dependency-free reference FFT/window, max-field peak
 //! selection, and `spectral_peak_t`-compatible quantization. The analysis
-//! window is generated from its mathematical formula. The resampler
-//! implementation and numeric FIR coefficients are retained from private Mac
-//! ARM64 oracle research; rights to redistribute those coefficients have not
-//! been established. Do not publish this source tree or coefficient table
-//! until that is resolved.
+//! window is generated from its mathematical formula. The resampler's numeric
+//! FIR coefficients were recovered by reverse-engineering Shazam for macOS and
+//! are implemented here for OpenShazam. The Shazam binary is not included.
 
 use std::f32::consts::PI;
 use std::sync::OnceLock;
@@ -15,7 +13,7 @@ use std::sync::OnceLock;
 // bit-sensitive accumulation schedule.
 #[allow(clippy::needless_range_loop)]
 pub mod resampler;
-// Retain the original coefficient array representation and values verbatim.
+// Keep OpenShazam's coefficient array representation and values stable.
 #[allow(clippy::large_const_arrays)]
 mod resampler_tables;
 pub mod stream;

@@ -34,7 +34,7 @@ if (-not [string]::IsNullOrWhiteSpace($Version) -and $Version -cne $workspaceVer
 
 $distDirectory = Join-Path $root 'dist\windows-x64'
 $requiredInputs = @(
-    'openshazam.exe',
+    'OpenShazam.exe',
     'OpenShazam.SettingsHost.dll',
     'THIRD-PARTY-NOTICES.txt',
     'Microsoft.WindowsAppRuntime.Bootstrap.dll',
@@ -99,7 +99,7 @@ if ([string]::IsNullOrWhiteSpace($ISCCPath) -or -not (Test-Path -LiteralPath $IS
 }
 
 New-Item -ItemType Directory -Path $distDirectory -Force | Out-Null
-$installerPath = Join-Path $distDirectory "Shazam-Setup-$workspaceVersion-x64.exe"
+$installerPath = Join-Path $distDirectory "OpenShazam-Setup-$workspaceVersion-x64.exe"
 $previousVersion = [Environment]::GetEnvironmentVariable('OPEN_SHAZAM_VERSION', 'Process')
 $locationPushed = $false
 try {

@@ -141,6 +141,11 @@ try {
         throw 'The generated third-party notice file is missing from the repository.'
     }
     $generatedNoticeText = [IO.File]::ReadAllText($generatedNoticePath) -replace "`r`n?", "`n"
+    $generatedNoticeText = [regex]::Replace($generatedNoticeText, '[ \t]+(?=\n|$)', '')
+    [IO.File]::WriteAllText(
+        $generatedNoticePath,
+        $generatedNoticeText,
+        [System.Text.UTF8Encoding]::new($false))
     if ($UpdateTrackedNotice) {
         $trackedNoticeText = ''
         if (Test-Path -LiteralPath $trackedNoticePath -PathType Leaf) {

@@ -1,9 +1,6 @@
-use std::os::windows::process::CommandExt;
 use std::{
-    io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs},
-    process::{Command, Stdio},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
@@ -257,21 +254,6 @@ fn validate_public_artwork_addresses(addresses: Vec<IpAddr>) -> Result<Vec<IpAdd
     Ok(unique)
 }
 
-pub(super) fn curl_resolve_entry(host: &str, port: u16, addresses: &[IpAddr]) -> Option<String> {
-    if host.parse::<IpAddr>().is_ok() {
-        return None;
-    }
-    let addresses = addresses
-        .iter()
-        .map(|address| match address {
-            IpAddr::V4(ip) => ip.to_string(),
-            IpAddr::V6(ip) => format!("[{ip}]"),
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    Some(format!("{host}:{port}:{addresses}"))
-}
-
 pub(super) fn supported_artwork_content_type(content_type: &str) -> bool {
     matches!(
         content_type
@@ -286,12 +268,10 @@ pub(super) fn supported_artwork_content_type(content_type: &str) -> bool {
 }
 
 const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024;
-const MAX_ARTWORK_METADATA_BYTES: usize = 8 * 1024;
 pub(super) const MAX_ARTWORK_REDIRECTS: usize = 4;
 pub(super) const ARTWORK_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
-const ARTWORK_RESPONSE_MARKER: &[u8] = b"\nOPEN SHAZAM IMAGE RESPONSE:";
 
-pub(super) struct CurlArtworkResponse {
+pub(super) struct WinHttpArtworkResponse {
     pub(super) status: u16,
     pub(super) redirect_url: String,
     pub(super) content_type: String,
@@ -299,110 +279,59 @@ pub(super) struct CurlArtworkResponse {
     pub(super) body: Vec<u8>,
 }
 
-fn parse_curl_artwork_output(output: &[u8]) -> Result<CurlArtworkResponse, String> {
-    if output.len() > MAX_ARTWORK_BYTES + MAX_ARTWORK_METADATA_BYTES {
-        return Err("artwork response exceeded the byte limit".to_owned());
-    }
-    let marker = output
-        .windows(ARTWORK_RESPONSE_MARKER.len())
-        .rposition(|window| window == ARTWORK_RESPONSE_MARKER)
-        .ok_or_else(|| "artwork response metadata was missing".to_owned())?;
-    let metadata = std::str::from_utf8(&output[marker + ARTWORK_RESPONSE_MARKER.len()..])
-        .map_err(|_| "artwork response metadata was not valid text".to_owned())?;
-    let mut fields = metadata.splitn(4, '\n');
-    let status = fields
-        .next()
-        .and_then(|value| value.trim().parse::<u16>().ok())
-        .ok_or_else(|| "artwork response status was invalid".to_owned())?;
-    let redirect_url = fields.next().unwrap_or_default().trim().to_owned();
-    let content_type = fields.next().unwrap_or_default().trim().to_owned();
-    let remote_ip = fields
-        .next()
-        .and_then(|value| value.trim().parse::<IpAddr>().ok())
-        .ok_or_else(|| "artwork server address was missing or invalid".to_owned())?;
-    if marker > MAX_ARTWORK_BYTES {
-        return Err("artwork response exceeded the byte limit".to_owned());
-    }
-    Ok(CurlArtworkResponse {
-        status,
-        redirect_url,
-        content_type,
-        remote_ip,
-        body: output[..marker].to_vec(),
-    })
-}
-
-pub(super) fn curl_artwork_request(
+pub(super) fn winhttp_artwork_request(
     url: &str,
-    resolve: Option<&str>,
+    pinned_ip: IpAddr,
     remaining: Duration,
-) -> Result<CurlArtworkResponse, String> {
-    let timeout = format!("{:.3}", remaining.as_secs_f64().max(0.1));
-    let max_bytes = MAX_ARTWORK_BYTES.to_string();
-    let write_out =
-        "\nOPEN SHAZAM IMAGE RESPONSE:%{http_code}\n%{redirect_url}\n%{content_type}\n%{remote_ip}"
-            .to_string();
-    let curl_program = shazam_http_lab::system_curl_program()
-        .map_err(|error| format!("artwork downloader unavailable: {error}"))?;
-    let mut command = Command::new(curl_program);
-    // curl is a console executable. Do not let artwork requests open a terminal
-    // window when Shazam itself is running as a GUI-subsystem application.
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    command.args([
-        "--disable",
-        "--fail",
-        "--proto",
-        "=https",
-        "--max-time",
-        &timeout,
-        "--max-filesize",
-        &max_bytes,
-        "--silent",
-        "--show-error",
-        "--proxy",
-        "",
-        "--output",
-        "-",
-    ]);
-    if let Some(resolve) = resolve {
-        command.args(["--resolve", resolve]);
+) -> Result<WinHttpArtworkResponse, String> {
+    if remaining.is_zero() {
+        return Err("artwork download timed out".to_owned());
     }
-    let mut child = command
-        .args(["--write-out", &write_out, url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("artwork downloader unavailable: {error}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "artwork downloader output was unavailable".to_owned())?;
-    let output_limit = MAX_ARTWORK_BYTES + MAX_ARTWORK_METADATA_BYTES + 1;
-    let mut output = Vec::with_capacity(64 * 1024);
-    let read_result = stdout
-        .by_ref()
-        .take(output_limit as u64)
-        .read_to_end(&mut output);
-    drop(stdout);
-    if let Err(error) = read_result {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("artwork response read failed: {error}"));
+    let cancelled = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let timed_out = AtomicBool::new(false);
+    let mut body = Vec::with_capacity(64 * 1024);
+    let response = thread::scope(|scope| {
+        let timer = scope.spawn(|| {
+            let deadline = Instant::now() + remaining;
+            while !finished.load(Ordering::Acquire) {
+                let now = Instant::now();
+                if now >= deadline {
+                    timed_out.store(true, Ordering::Release);
+                    cancelled.store(true, Ordering::Release);
+                    return;
+                }
+                thread::sleep((deadline - now).min(Duration::from_millis(10)));
+            }
+        });
+        let response = shazam_http_lab::download_https_to_writer_pinned(
+            url,
+            pinned_ip,
+            &mut body,
+            MAX_ARTWORK_BYTES as u64,
+            remaining,
+            &cancelled,
+        );
+        finished.store(true, Ordering::Release);
+        let _ = timer.join();
+        response
+    });
+    if timed_out.load(Ordering::Acquire) {
+        return Err("artwork download timed out".to_owned());
     }
-    if output.len() > MAX_ARTWORK_BYTES + MAX_ARTWORK_METADATA_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
+    let response = response.map_err(|_| "artwork download failed".to_owned())?;
+    if response.bytes_written != body.len() as u64 || body.len() > MAX_ARTWORK_BYTES {
         return Err("artwork response exceeded the byte limit".to_owned());
     }
-    let status = child
-        .wait()
-        .map_err(|error| format!("artwork downloader wait failed: {error}"))?;
-    if !status.success() {
-        return Err("artwork download failed or exceeded its transfer limits".to_owned());
-    }
-
-    parse_curl_artwork_output(&output)
+    Ok(WinHttpArtworkResponse {
+        status: response.status,
+        redirect_url: response.location.unwrap_or_default(),
+        content_type: response.content_type.unwrap_or_default(),
+        remote_ip: response
+            .remote_ip
+            .ok_or_else(|| "artwork server address was missing".to_owned())?,
+        body,
+    })
 }
 
 #[cfg(test)]
@@ -573,11 +502,10 @@ mod tests {
             "8.8.8.8".parse().unwrap(),
             "2001:4860:4860::8888".parse().unwrap(),
         ];
-        assert_eq!(
-            super::curl_resolve_entry("images.example.test", 443, &addresses),
-            Some("images.example.test:443:8.8.8.8,[2001:4860:4860::8888]".to_owned())
-        );
-        assert!(super::curl_resolve_entry("8.8.8.8", 443, &addresses).is_none());
+        assert!(addresses
+            .iter()
+            .all(|address| super::is_public_artwork_address(*address)));
+        assert!(!addresses.contains(&"127.0.0.1".parse().unwrap()));
         assert!(super::supported_artwork_content_type("image/jpeg"));
         assert!(super::supported_artwork_content_type(
             "IMAGE/PNG; charset=binary"
@@ -588,25 +516,38 @@ mod tests {
     }
 
     #[test]
-    fn ui209_curl_artwork_output_is_bounded_and_extracts_response_metadata() {
-        let output = b"image-bytes\nOPEN SHAZAM IMAGE RESPONSE:302\nhttps://cdn.example.test/cover.png\nimage/png\n8.8.8.8";
-        let response = super::parse_curl_artwork_output(output).unwrap();
-        assert_eq!(response.status, 302);
-        assert_eq!(response.redirect_url, "https://cdn.example.test/cover.png");
-        assert_eq!(response.content_type, "image/png");
-        assert_eq!(
-            response.remote_ip,
-            "8.8.8.8".parse::<std::net::IpAddr>().unwrap()
-        );
-        assert_eq!(response.body, b"image-bytes");
+    fn ui209_winhttp_artwork_response_is_bounded_and_mime_allowlisted() {
+        assert_eq!(super::MAX_ARTWORK_BYTES, 8 * 1024 * 1024);
+        assert!(super::supported_artwork_content_type("image/jpeg"));
+        assert!(super::supported_artwork_content_type("image/png"));
+        assert!(super::supported_artwork_content_type("image/webp"));
+        assert!(!super::supported_artwork_content_type("text/html"));
+    }
 
-        let oversized =
-            vec![b'x'; super::MAX_ARTWORK_BYTES + super::MAX_ARTWORK_METADATA_BYTES + 1];
-        assert!(super::parse_curl_artwork_output(&oversized).is_err());
-        let oversized_body = format!(
-            "{}\nOPEN SHAZAM IMAGE RESPONSE:200\n\nimage/jpeg\n8.8.8.8",
-            "x".repeat(super::MAX_ARTWORK_BYTES + 1)
-        );
-        assert!(super::parse_curl_artwork_output(oversized_body.as_bytes()).is_err());
+    #[test]
+    #[ignore = "requires live HTTPS"]
+    fn live_winhttp_artwork_keeps_hostname_tls_and_pinned_peer_verification() {
+        let (host, port) = super::resource_host_port(
+            "https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png",
+        )
+        .unwrap();
+        let address = super::resolve_public_artwork_addresses_with_timeout(
+            &host,
+            port,
+            Duration::from_secs(5),
+        )
+        .unwrap()[0];
+        let response = super::winhttp_artwork_request(
+            "https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png",
+            address,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.remote_ip, address);
+        assert!(super::supported_artwork_content_type(
+            &response.content_type
+        ));
+        assert!(!response.body.is_empty());
     }
 }

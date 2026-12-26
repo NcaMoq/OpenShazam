@@ -1,7 +1,13 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use super::artwork_pipeline::artwork_pixels_row_stride;
+use super::composition_history_rows::HistoryRowVisualData;
+use super::composition_history_text::HistoryTextRow;
 use super::composition_scene::{AnimationSnapshot, CompositionScene};
+use super::internal_log::{log_internal_error, log_internal_failure};
 #[cfg(test)]
 pub(super) use super::text_layout::measure_directwrite_text_layout;
 use super::text_layout::TextLayout;
@@ -9,32 +15,37 @@ use super::{
     aspect_fit_rect, bgra_buffer_layout, composition_scale_for_dpi, create_popup_arrow_geometry,
     create_popup_outline_geometry, create_ui_icon_bitmap, d2d_color, d2d_color_from_system,
     fallback_match_artwork_rect, gradient_origin_transform, header_fill_scope,
-    history_artwork_frame, history_first_insert_progress, history_row_top, history_text_rects,
-    history_title_color, localized_ui_text, native_icon_layout, no_match_copy,
+    history_artwork_frame, history_content_height, history_first_insert_progress, history_row_top,
+    history_text_rects, history_title_color, localized_ui_text, native_icon_layout, no_match_copy,
     overlay_surface_error, popup_base_color, popup_outline_center, rect, result_artwork_rect,
     result_details_rects, result_gradient_colors, result_overlay_failure_matches,
     result_overlay_identity_matches_phase, result_overlay_motion_animation, result_panel_draw_top,
-    result_panel_top_at, should_replace_cached_artwork, status_text_progress, timeout_copy,
-    ui_language, AppState, Arc, ArrowEdge, CachedArtworkBitmap, CaptureMode, Color, Compositor,
-    Error, GetClientRect, HashMap, HeaderFillScope, HistoryCompositionKey, HistoryMutationEvent,
-    ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget,
-    ID2D1Layer, ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush, IDWriteFactory,
-    IDWriteTextFormat, Instant, Interface, LayeredSurface, MainPhase, Matrix3x2, RefCell,
-    ResultOverlayContentKey, ResultOverlayIdentity, ResultOverlayMotionKey, StatusCycle, Theme,
-    Track, UiLanguage, UiTextKey, Vector2, WindowKind, COMPOSITION_RESULT_CARD_ENABLED,
-    CONTENT_HEIGHT, CONTENT_WIDTH, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_COMBINE_MODE_UNION, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_END_CLOSED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE,
-    D2D1_PIXEL_FORMAT, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D_RECT_F, D2D_SIZE_U, DWRITE_MEASURING_MODE_NATURAL,
-    DXGI_FORMAT_B8G8R8A8_UNORM, EMPTY_HISTORY_ROW_TOPS, FALLBACK_MATCH_DARK_PIXELS,
-    FALLBACK_MATCH_LIGHT_PIXELS, HISTORY_HEIGHT, HISTORY_INSERT_TRANSITION, HISTORY_ROW_HEIGHT,
-    HISTORY_ROW_PITCH, HWND, MAIN_WINDOW_HEIGHT, POPUP_ARROW_HEIGHT, RECT,
-    RESULT_ARTWORK_CORNER_RADIUS, RESULT_CLOSE_ICON_PIXELS, SETTINGS_ICON_PIXELS, TOP_HEIGHT,
-    WHITE_CLOSE_ICON_PIXELS,
+    result_panel_top_at, set_internal_ui_error, should_replace_cached_artwork,
+    status_text_progress, timeout_copy, ui_language, AppState, Arc, ArrowEdge, CachedArtworkBitmap,
+    CaptureMode, Color, CompositionRasterTarget, Compositor, Error, FeedbackState, GetClientRect,
+    HashMap, HeaderFillScope, HistoryCompositionKey, HistoryMutationEvent, ID2D1Bitmap,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry, ID2D1Layer, ID2D1LinearGradientBrush,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, IDWriteFactory, IDWriteTextFormat, Instant, Interface,
+    MainPhase, Matrix3x2, RefCell, ResultOverlayContentKey, ResultOverlayIdentity,
+    ResultOverlayMotionKey, StatusCycle, Theme, Track, UiErrorText, UiLanguage, UiTextKey, Vector2,
+    WindowKind, COMPOSITION_RESULT_CARD_ENABLED, CONTENT_HEIGHT, CONTENT_WIDTH,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_COMBINE_MODE_INTERSECT,
+    D2D1_COMBINE_MODE_UNION, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_PIXEL_FORMAT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D_RECT_F,
+    D2D_SIZE_U, DWRITE_MEASURING_MODE_NATURAL, DXGI_FORMAT_B8G8R8A8_UNORM, EMPTY_HISTORY_ROW_TOPS,
+    FALLBACK_MATCH_DARK_PIXELS, FALLBACK_MATCH_LIGHT_PIXELS, HISTORY_HEIGHT,
+    HISTORY_INSERT_TRANSITION, HISTORY_ROW_HEIGHT, HISTORY_ROW_PITCH, HWND, MAIN_WINDOW_HEIGHT,
+    POPUP_ARROW_HEIGHT, RECT, RESULT_ARTWORK_CORNER_RADIUS, RESULT_CLOSE_ICON_PIXELS,
+    SETTINGS_ICON_PIXELS, TOP_HEIGHT, WHITE_CLOSE_ICON_PIXELS,
 };
+
+pub(super) fn is_device_lost_hresult(code: windows::core::HRESULT) -> bool {
+    matches!(
+        code.0 as u32,
+        0x8899_000C | 0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020
+    )
+}
 
 struct Palette {
     white: ID2D1SolidColorBrush,
@@ -58,6 +69,92 @@ struct CachedResultPanelBitmap {
     key: ResultOverlayContentKey,
     bitmap: ID2D1Bitmap,
     pixels: Arc<[u8]>,
+}
+
+fn history_content_fingerprint(app: &AppState, dpi: u32, language: UiLanguage) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    dpi.hash(&mut hasher);
+    language.id().hash(&mut hasher);
+    app.theme_generation.hash(&mut hasher);
+    app.scroll_offset.to_bits().hash(&mut hasher);
+    app.hovered_row.hash(&mut hasher);
+    for track in &app.history {
+        track.display_id.hash(&mut hasher);
+        track.title.hash(&mut hasher);
+        track.artist.hash(&mut hasher);
+        track.recognized_date_label.hash(&mut hasher);
+        if let Some((_, artwork)) = app.artwork_resources.get(&track.display_id) {
+            artwork.width.hash(&mut hasher);
+            artwork.height.hash(&mut hasher);
+            artwork.fingerprint.hash(&mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn header_gradient_colors(theme: Theme, phase: &MainPhase, edge: ArrowEdge) -> [(u8, u8, u8); 2] {
+    if matches!(phase, MainPhase::NoMatch { .. } | MainPhase::Offline { .. }) {
+        return result_gradient_colors(theme, edge);
+    }
+
+    let colors = match theme {
+        Theme::Light => [(0, 103, 255), (3, 187, 255)],
+        Theme::Dark => [(0, 0, 0), (55, 66, 73)],
+    };
+    match edge {
+        ArrowEdge::Top => colors,
+        ArrowEdge::Bottom => [colors[1], colors[0]],
+    }
+}
+
+// Keep each layer explicit: collapsing these into one flag would make fallback
+// selection harder to audit when a Composition visual is temporarily missing.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn composition_frame_fallback_required(
+    phase: &MainPhase,
+    has_history: bool,
+    first_insert_fade_active: bool,
+    header_active: bool,
+    controls_active: bool,
+    skeleton_active: bool,
+    history_active: bool,
+    status_active: bool,
+    feedback_active: bool,
+    result_panel_active: bool,
+) -> bool {
+    let controls_required = matches!(
+        phase,
+        MainPhase::Ready
+            | MainPhase::Starting { .. }
+            | MainPhase::Cancelling { .. }
+            | MainPhase::Listening { .. }
+            | MainPhase::Matched { .. }
+            | MainPhase::Error { .. }
+    );
+    let status_required = matches!(
+        phase,
+        MainPhase::Ready
+            | MainPhase::Starting { .. }
+            | MainPhase::Cancelling { .. }
+            | MainPhase::Listening { .. }
+            | MainPhase::Matched { .. }
+            | MainPhase::Error { .. }
+    );
+    let feedback_required = matches!(phase, MainPhase::Error { .. } | MainPhase::Timeout { .. });
+    let history_ready = if has_history {
+        history_active && (!first_insert_fade_active || skeleton_active)
+    } else {
+        skeleton_active
+    };
+
+    !header_active
+        || (controls_required && !controls_active)
+        || !history_ready
+        || (status_required && !status_active)
+        || (feedback_required && !feedback_active)
+        || !result_panel_active
 }
 
 fn solid(
@@ -242,14 +339,12 @@ fn create_palette(
 pub(super) struct Renderer {
     factory: ID2D1Factory,
     write_factory: IDWriteFactory,
+    rendering_context: ID2D1DeviceContext,
     target: ID2D1RenderTarget,
     settings_icon: ID2D1Bitmap,
     white_close_icon: ID2D1Bitmap,
     result_close_icon: ID2D1Bitmap,
     fallback_match_artwork: Option<(ID2D1Bitmap, ID2D1Bitmap)>,
-    hwnd_target: Option<ID2D1HwndRenderTarget>,
-    dc_target: Option<ID2D1DCRenderTarget>,
-    layered_surface: Option<LayeredSurface>,
     palette: Palette,
     text: TextLayout,
     language: UiLanguage,
@@ -257,17 +352,24 @@ pub(super) struct Renderer {
     theme_generation: u64,
     composition: Option<CompositionScene>,
     status_text_composition_enabled: bool,
-    popup_layer: Option<ID2D1Layer>,
+    history_text_composition_enabled: bool,
+    history_rows_composition_enabled: bool,
+    header_controls_composition_enabled: bool,
     history_skeleton_layer: Option<ID2D1Layer>,
     artwork_layer: Option<ID2D1Layer>,
     artwork_geometries: [(u32, ID2D1Geometry); 2],
     artwork_bitmaps: RefCell<HashMap<u64, CachedArtworkBitmap>>,
     popup_outline: RefCell<Option<(ArrowEdge, u32, ID2D1Geometry)>>,
     popup_header: RefCell<Option<(ArrowEdge, u32, ID2D1Geometry)>>,
+    composition_header: RefCell<Option<(ArrowEdge, u32, ID2D1Geometry)>>,
     result_panel_bitmap: Option<CachedResultPanelBitmap>,
+    feedback_composition_enabled: bool,
+    feedback_composition_failure_reported: bool,
     result_panel_bitmap_failure_key: Option<ResultOverlayContentKey>,
     history_overlay_failure_transition: Option<Instant>,
     history_scroll_overlay_failure: Option<Instant>,
+    history_content_pixels: Option<(Vec<u8>, D2D_SIZE_U)>,
+    history_content_fingerprint: Option<u64>,
     result_overlay_content_key: Option<ResultOverlayContentKey>,
     result_overlay_failure_key: Option<ResultOverlayContentKey>,
     result_overlay_motion_key: Option<ResultOverlayMotionKey>,
@@ -310,38 +412,33 @@ impl Renderer {
                 width: (client.right - client.left).max(1) as u32,
                 height: (client.bottom - client.top).max(1) as u32,
             };
-            let target_properties = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: if kind == WindowKind::Main {
-                        D2D1_ALPHA_MODE_PREMULTIPLIED
-                    } else {
-                        D2D1_ALPHA_MODE_IGNORE
-                    },
-                },
-                dpiX: dpi as f32,
-                dpiY: dpi as f32,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: Default::default(),
-            };
-            let (target, hwnd_target, dc_target, layered_surface) = if kind == WindowKind::Main {
-                let surface = LayeredSurface::new(size.width, size.height)?;
-                let dc_target = factory.CreateDCRenderTarget(&target_properties)?;
-                dc_target.BindDC(surface.dc, &client)?;
-                let target: ID2D1RenderTarget = dc_target.cast()?;
-                (target, None, Some(dc_target), Some(surface))
-            } else {
-                let hwnd_properties = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            let composition = if kind == WindowKind::Main {
+                Some(CompositionScene::new(
                     hwnd,
-                    pixelSize: size,
-                    presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-                };
-                let target =
-                    factory.CreateHwndRenderTarget(&target_properties, &hwnd_properties)?;
-                let render_target: ID2D1RenderTarget = target.cast()?;
-                (render_target, Some(target), None, None)
+                    size,
+                    &factory,
+                    &write_factory,
+                    &compositor,
+                    theme,
+                    arrow_edge,
+                    arrow_center,
+                    dpi,
+                    animate_startup_logo,
+                )?)
+            } else {
+                None
             };
+            let rendering_context = composition
+                .as_ref()
+                .ok_or_else(|| {
+                    Error::new(
+                        windows::core::HRESULT(0x80004005u32 as i32),
+                        "The main analysis window requires a Composition rendering device",
+                    )
+                })?
+                .create_rendering_context()?;
+            rendering_context.SetDpi(dpi as f32, dpi as f32);
+            let target: ID2D1RenderTarget = rendering_context.cast()?;
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let settings_icon = create_ui_icon_bitmap(&target, SETTINGS_ICON_PIXELS, 32, 32)?;
             let white_close_icon = create_ui_icon_bitmap(&target, WHITE_CLOSE_ICON_PIXELS, 24, 24)?;
@@ -357,26 +454,6 @@ impl Renderer {
             };
             let palette = create_palette(&target, theme, system_foreground)?;
             let text = TextLayout::new(&write_factory)?;
-            let composition = if kind == WindowKind::Main {
-                Some(CompositionScene::new(
-                    hwnd,
-                    &factory,
-                    &write_factory,
-                    &compositor,
-                    theme,
-                    arrow_edge,
-                    arrow_center,
-                    dpi,
-                    animate_startup_logo,
-                )?)
-            } else {
-                None
-            };
-            let popup_layer = if kind == WindowKind::Main {
-                Some(target.CreateLayer(None)?)
-            } else {
-                None
-            };
             let history_skeleton_layer = if kind == WindowKind::Main {
                 Some(target.CreateLayer(None)?)
             } else {
@@ -412,14 +489,12 @@ impl Renderer {
             Ok(Self {
                 factory,
                 write_factory,
+                rendering_context,
                 target,
                 settings_icon,
                 white_close_icon,
                 result_close_icon,
                 fallback_match_artwork,
-                hwnd_target,
-                dc_target,
-                layered_surface,
                 palette,
                 text,
                 language: ui_language(),
@@ -427,17 +502,24 @@ impl Renderer {
                 theme_generation,
                 composition,
                 status_text_composition_enabled: false,
-                popup_layer,
+                history_text_composition_enabled: false,
+                history_rows_composition_enabled: false,
+                header_controls_composition_enabled: false,
                 history_skeleton_layer,
                 artwork_layer: Some(artwork_layer),
                 artwork_geometries,
                 artwork_bitmaps: RefCell::new(HashMap::new()),
                 popup_outline: RefCell::new(None),
                 popup_header: RefCell::new(None),
+                composition_header: RefCell::new(None),
                 result_panel_bitmap: None,
+                feedback_composition_enabled: false,
+                feedback_composition_failure_reported: false,
                 result_panel_bitmap_failure_key: None,
                 history_overlay_failure_transition: None,
                 history_scroll_overlay_failure: None,
+                history_content_pixels: None,
+                history_content_fingerprint: None,
                 result_overlay_content_key: None,
                 result_overlay_failure_key: None,
                 result_overlay_motion_key: None,
@@ -566,65 +648,68 @@ impl Renderer {
 
     /// # Safety
     /// This must run on the renderer's owning UI thread with a live DC target
-    /// and layered surface; the helper restores the main surface before return.
+    /// and raster surface; the helper restores the main surface before return.
     #[deny(unsafe_op_in_unsafe_fn)]
     unsafe fn rasterize_result_panel(
-        &self,
+        &mut self,
         app: &AppState,
     ) -> windows::core::Result<(Vec<u8>, u32, u32)> {
-        // SAFETY: All Direct2D interfaces belong to this renderer and the
-        // temporary offscreen surface remains alive through BindDC/draw/read.
+        let scale = composition_scale_for_dpi(self.dpi);
+        let width = (CONTENT_WIDTH as f32 * scale).ceil() as u32;
+        let height = (TOP_HEIGHT as f32 * scale).ceil() as u32;
+        // SAFETY: The renderer and Composition device remain on their owning
+        // UI STA, and drawing is paired before the GPU staging bitmap is mapped.
+        let pixels = unsafe {
+            self.rasterize_on_composition_device(
+                D2D_SIZE_U { width, height },
+                |renderer| match &app.phase {
+                    MainPhase::Matched { track, .. } => {
+                        renderer.draw_result_panel(app, track, 0.0, app.arrow_edge, false)
+                    }
+                    MainPhase::NoMatch { .. } => {
+                        renderer.draw_no_match_panel(0.0, false, app.arrow_edge, false)
+                    }
+                    MainPhase::Offline { .. } => {
+                        renderer.draw_no_match_panel(0.0, true, app.arrow_edge, false)
+                    }
+                    _ => Err(Error::new(
+                        windows::core::HRESULT(0x80070057_u32 as i32),
+                        "Cannot rasterize a result card outside a result phase",
+                    )),
+                },
+            )?
+        };
+        Ok((pixels, width, height))
+    }
+
+    /// Render a cached snapshot into a bitmap on the same D2D device as the
+    /// Composition scene, then read it only when an animation snapshot changes.
+    ///
+    /// # Safety
+    /// Must run on the renderer's UI STA; the callback may use only this
+    /// renderer's device-compatible Direct2D resources.
+    #[deny(unsafe_op_in_unsafe_fn)]
+    unsafe fn rasterize_on_composition_device(
+        &mut self,
+        size: D2D_SIZE_U,
+        draw: impl FnOnce(&mut Self) -> windows::core::Result<()>,
+    ) -> windows::core::Result<Vec<u8>> {
+        // SAFETY: Caller preserves this renderer's UI-thread and COM ownership.
         unsafe {
-            let dc_target = self.dc_target.as_ref().ok_or_else(|| {
-                Error::new(
-                    windows::core::HRESULT(0x80004005_u32 as i32),
-                    "The result card requires a Direct2D DC render target",
-                )
-            })?;
-            let main_surface = self.layered_surface.as_ref().ok_or_else(|| {
-                Error::new(
-                    windows::core::HRESULT(0x80004005_u32 as i32),
-                    "The result card requires a layered main-window surface",
-                )
-            })?;
-            let scale = composition_scale_for_dpi(self.dpi);
-            let width = (CONTENT_WIDTH as f32 * scale).ceil() as u32;
-            let height = (TOP_HEIGHT as f32 * scale).ceil() as u32;
-            let offscreen = LayeredSurface::new(width, height)?;
-            let offscreen_bounds = RECT {
-                left: 0,
-                top: 0,
-                right: width as i32,
-                bottom: height as i32,
-            };
-            dc_target.BindDC(offscreen.dc, &offscreen_bounds)?;
+            let raster = CompositionRasterTarget::new(&self.rendering_context, size, self.dpi)?;
+            raster
+                .context
+                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let previous_target = self.target.clone();
+            self.target = raster.context.cast()?;
             self.target.BeginDraw();
-            self.target.Clear(Some(&d2d_color(0, 0, 0, 0.0)));
-            let draw_result = match &app.phase {
-                MainPhase::Matched { track, .. } => {
-                    self.draw_result_panel(app, track, 0.0, app.arrow_edge)
-                }
-                MainPhase::NoMatch { .. } => self.draw_no_match_panel(0.0, false, app.arrow_edge),
-                MainPhase::Offline { .. } => self.draw_no_match_panel(0.0, true, app.arrow_edge),
-                _ => Err(Error::new(
-                    windows::core::HRESULT(0x80070057_u32 as i32),
-                    "Cannot rasterize a result card outside a result phase",
-                )),
-            };
+            raster.clear();
+            let draw_result = draw(self);
             let end_result = self.target.EndDraw(None, None);
-            let main_bounds = RECT {
-                left: 0,
-                top: 0,
-                right: main_surface.size.width as i32,
-                bottom: main_surface.size.height as i32,
-            };
-            let restore_result = dc_target.BindDC(main_surface.dc, &main_bounds);
+            self.target = previous_target;
             draw_result?;
             end_result?;
-            restore_result?;
-
-            let pixels = offscreen.pixel_bytes();
-            Ok((pixels.to_vec(), width, height))
+            raster.read_pixels()
         }
     }
 
@@ -633,8 +718,7 @@ impl Renderer {
     /// the renderer's UI thread.
     #[deny(unsafe_op_in_unsafe_fn)]
     pub(super) unsafe fn on_size(&mut self, hwnd: HWND) {
-        // SAFETY: The HWND belongs to this renderer and all D2D interfaces and
-        // layered DC handles are owned by `self` on this UI thread.
+        // SAFETY: The HWND and Composition surfaces belong to this renderer.
         unsafe {
             let mut client = RECT::default();
             if GetClientRect(hwnd, &mut client).is_ok() {
@@ -642,22 +726,9 @@ impl Renderer {
                     width: (client.right - client.left).max(1) as u32,
                     height: (client.bottom - client.top).max(1) as u32,
                 };
-                if let Some(target) = self.hwnd_target.as_ref() {
-                    let _ = target.Resize(&size);
-                }
-                if let (Some(surface), Some(target)) =
-                    (self.layered_surface.as_mut(), self.dc_target.as_ref())
-                {
-                    let width = size.width.max(1);
-                    let height = size.height.max(1);
-                    if surface.size.width != width || surface.size.height != height {
-                        if let Ok(replacement) = LayeredSurface::new(width, height) {
-                            if target.BindDC(replacement.dc, &client).is_ok() {
-                                *surface = replacement;
-                            }
-                        }
-                    } else {
-                        let _ = target.BindDC(surface.dc, &client);
+                if let Some(composition) = self.composition.as_mut() {
+                    if let Err(error) = composition.resize_frame(size) {
+                        log_internal_failure("graphics.frame_resize_failed", &error);
                     }
                 }
             }
@@ -677,13 +748,23 @@ impl Renderer {
             self.target.SetDpi(self.dpi as f32, self.dpi as f32);
             if let Some(composition) = self.composition.as_mut() {
                 if let Err(error) = composition.set_dpi(self.dpi) {
-                    app.message = Some(format!("Composition DPI update failed: {error}"));
+                    set_internal_ui_error(
+                        app,
+                        "ui.composition_dpi_update_failed",
+                        Some(error.code().0),
+                        UiErrorText::Internal,
+                    );
                 }
             }
             self.on_size(hwnd);
             if let Ok(palette) = create_palette(&self.target, app.theme, app.system_foreground) {
                 self.palette = palette;
                 self.theme_generation = app.theme_generation;
+                if let Some(scene) = self.composition.as_mut() {
+                    if let Err(error) = scene.set_theme(app.theme) {
+                        log_internal_failure("graphics.theme_update_failed", &error);
+                    }
+                }
             }
         }
     }
@@ -693,6 +774,11 @@ impl Renderer {
             if let Ok(palette) = create_palette(&self.target, app.theme, app.system_foreground) {
                 self.palette = palette;
                 self.theme_generation = app.theme_generation;
+                if let Some(scene) = self.composition.as_mut() {
+                    if let Err(error) = scene.set_theme(app.theme) {
+                        log_internal_failure("graphics.theme_update_failed", &error);
+                    }
+                }
             }
         }
     }
@@ -707,24 +793,242 @@ impl Renderer {
         }
     }
 
+    unsafe fn prepare_history_rows_overlay(
+        &mut self,
+        app: &AppState,
+        body_top: f32,
+        now: Instant,
+    ) -> bool {
+        let inserting = app.history_transition.is_some_and(|transition| {
+            matches!(
+                transition.event,
+                HistoryMutationEvent::Insert { index: 0, .. }
+            ) && now.saturating_duration_since(transition.started_at) < HISTORY_INSERT_TRANSITION
+        });
+        if app.history.is_empty() || inserting || self.composition.is_none() {
+            if let Some(scene) = self.composition.as_mut() {
+                let _ = scene.history_rows.hide();
+            }
+            self.history_rows_composition_enabled = false;
+            return false;
+        }
+
+        let rows = app
+            .history
+            .iter()
+            .enumerate()
+            .map(|(index, track)| HistoryRowVisualData {
+                display_id: track.display_id,
+                artwork: app
+                    .artwork_resources
+                    .get(&track.display_id)
+                    .map(|(_, pixels)| pixels),
+                hovered: app.hovered_row == Some(index),
+            })
+            .collect::<Vec<_>>();
+        let Some(scene) = self.composition.as_mut() else {
+            self.history_rows_composition_enabled = false;
+            return false;
+        };
+        // SAFETY: Scene resources and the AppState pixel buffers are live on
+        // the owning UI STA for this synchronous visual update.
+        let result = unsafe {
+            scene.history_rows.update(
+                &scene.compositor,
+                &scene.result_overlay._graphics_device,
+                &rows,
+                app.theme,
+                self.dpi,
+                body_top,
+                app.scroll_offset,
+                app.history_scroll_animation,
+                now,
+            )
+        };
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                let _ = scene.history_rows.hide();
+                self.history_rows_composition_enabled = false;
+                log_internal_failure("history.rows_composition_failed", &error);
+                false
+            }
+        }
+    }
+
+    unsafe fn prepare_history_text_overlay(&mut self, app: &AppState, now: Instant) -> bool {
+        // The insertion surface already contains the complete transitioning
+        // history snapshot. Hide the settled text layer during that interval
+        // so it cannot paint stale rows over the moving snapshot.
+        let inserting = app.history_transition.is_some_and(|transition| {
+            matches!(
+                transition.event,
+                HistoryMutationEvent::Insert { index: 0, .. }
+            ) && now.saturating_duration_since(transition.started_at) < HISTORY_INSERT_TRANSITION
+        });
+        if app.history.is_empty() || inserting || self.composition.is_none() {
+            if let Some(scene) = self.composition.as_mut() {
+                let _ = scene.history_text_overlay.hide();
+            }
+            self.history_text_composition_enabled = false;
+            return false;
+        }
+
+        let mut rows = Vec::with_capacity(app.history.len());
+        for (index, track) in app.history.iter().enumerate() {
+            let metrics = match self.text.history_metrics(&self.write_factory, track) {
+                Ok(metrics) => metrics,
+                Err(error) => {
+                    if let Some(scene) = self.composition.as_mut() {
+                        let _ = scene.history_text_overlay.hide();
+                    }
+                    self.history_text_composition_enabled = false;
+                    log_internal_failure("history.text_measure_failed", &error);
+                    return false;
+                }
+            };
+            let top = index as f32 * HISTORY_ROW_PITCH;
+            let text = history_text_rects(
+                top,
+                metrics.title.height,
+                metrics.artist.height,
+                metrics.date.height,
+            );
+            rows.push(HistoryTextRow {
+                title: &track.title,
+                artist: &track.artist,
+                date: &track.recognized_date_label,
+                title_rect: text.title,
+                artist_rect: text.artist,
+                date_rect: text.date,
+                artwork_rect: history_artwork_frame(top),
+                show_music_note: !app.artwork_resources.contains_key(&track.display_id),
+            });
+        }
+
+        let mut hasher = DefaultHasher::new();
+        app.theme_generation.hash(&mut hasher);
+        self.dpi.hash(&mut hasher);
+        self.language.id().hash(&mut hasher);
+        for row in &rows {
+            row.title.hash(&mut hasher);
+            row.artist.hash(&mut hasher);
+            row.date.hash(&mut hasher);
+            row.show_music_note.hash(&mut hasher);
+        }
+        let fingerprint = hasher.finish();
+        let content_height = history_content_height(rows.len());
+        let Some(scene) = self.composition.as_mut() else {
+            self.history_text_composition_enabled = false;
+            return false;
+        };
+        // SAFETY: The scene, graphics device, DirectWrite factory, and text
+        // rows are all live on this renderer's owning UI STA for this sync draw.
+        let result = unsafe {
+            scene.history_text_overlay.update(
+                &scene.compositor,
+                &scene.result_overlay._graphics_device,
+                &self.write_factory,
+                &rows,
+                fingerprint,
+                content_height,
+                app.theme,
+                self.language,
+                self.dpi,
+            )
+        };
+        match result {
+            Ok(()) => {
+                self.history_text_composition_enabled = true;
+                true
+            }
+            Err(error) => {
+                let _ = scene.history_text_overlay.hide();
+                self.history_text_composition_enabled = false;
+                log_internal_failure("history.text_composition_failed", &error);
+                false
+            }
+        }
+    }
+
     unsafe fn prepare_history_scroll_overlay(&mut self, app: &AppState, body_top: f32) -> bool {
         // SAFETY: This renderer and its Composition/Direct2D resources are
         // confined to the UI thread for the duration of the offscreen pass.
         unsafe {
-            let Some(animation) = app.history_scroll_animation else {
+            if self.history_rows_composition_enabled {
                 if let Some(scene) = self.composition.as_mut() {
                     let _ = scene.history_scroll_overlay.hide();
                 }
-                self.history_scroll_overlay_failure = None;
-                return false;
-            };
+                if app.history_scroll_animation.is_some() {
+                    return false;
+                }
+                let fingerprint = history_content_fingerprint(app, self.dpi, self.language);
+                if self.history_content_fingerprint == Some(fingerprint) {
+                    return false;
+                }
+                return match self.rasterize_history_scroll_snapshot(
+                    app,
+                    app.scroll_offset.max(0.0),
+                    HISTORY_HEIGHT as f32,
+                ) {
+                    Ok((pixels, size)) => {
+                        self.history_content_pixels = Some((pixels, size));
+                        self.history_content_fingerprint = Some(fingerprint);
+                        false
+                    }
+                    Err(error) => {
+                        self.history_content_pixels = None;
+                        self.history_content_fingerprint = None;
+                        log_internal_error("history.insert_snapshot_failed", Some(error.code().0));
+                        false
+                    }
+                };
+            }
             if app.history.is_empty() || app.history_transition.is_some() {
                 if let Some(scene) = self.composition.as_mut() {
                     let _ = scene.history_scroll_overlay.hide();
                 }
                 self.history_scroll_overlay_failure = None;
+                if app.history.is_empty() {
+                    self.history_content_pixels = None;
+                    self.history_content_fingerprint = None;
+                }
                 return false;
             }
+            let Some(animation) = app.history_scroll_animation else {
+                let fingerprint = history_content_fingerprint(app, self.dpi, self.language);
+                if let Some(scene) = self.composition.as_mut() {
+                    if let Err(error) = scene.history_scroll_overlay.hide() {
+                        log_internal_failure("history.settled_overlay_hide_failed", &error);
+                    }
+                }
+                self.history_scroll_overlay_failure = None;
+                if self.history_content_fingerprint == Some(fingerprint) {
+                    return false;
+                }
+
+                // Keep a CPU snapshot for the one-row insertion transition,
+                // but leave settled rows to the base frame. The scroll layer
+                // can be transparent on some Composition surfaces even when
+                // its hit-test state is valid.
+                return match self.rasterize_history_scroll_snapshot(
+                    app,
+                    app.scroll_offset.max(0.0),
+                    HISTORY_HEIGHT as f32,
+                ) {
+                    Ok((pixels, size)) => {
+                        self.history_content_pixels = Some((pixels, size));
+                        self.history_content_fingerprint = Some(fingerprint);
+                        false
+                    }
+                    Err(error) => {
+                        self.history_content_pixels = None;
+                        self.history_content_fingerprint = None;
+                        log_internal_failure("history.scroll_snapshot_failed", &error);
+                        false
+                    }
+                };
+            };
             if self.history_scroll_overlay_failure == Some(animation.started_at) {
                 return false;
             }
@@ -794,8 +1098,10 @@ impl Renderer {
                     if let Some(scene) = self.composition.as_mut() {
                         let _ = scene.history_scroll_overlay.hide();
                     }
+                    self.history_content_pixels = None;
+                    self.history_content_fingerprint = None;
                     self.history_scroll_overlay_failure = Some(animation.started_at);
-                    eprintln!("Windows UI history scroll Composition failed; using Direct2D fallback: {error}");
+                    log_internal_failure("history.scroll_composition_failed", &error);
                     false
                 }
             }
@@ -826,6 +1132,10 @@ impl Renderer {
             self.history_overlay_failure_transition = None;
             return false;
         };
+        if app.history_scroll_animation.is_some() {
+            self.history_overlay_failure_transition = Some(transition.started_at);
+            return false;
+        }
         let key = HistoryCompositionKey {
             started_at: transition.started_at,
             scroll_offset_bits: app.scroll_offset.to_bits(),
@@ -859,12 +1169,30 @@ impl Renderer {
 
         let result = (|| -> windows::core::Result<()> {
             let row_pixels = unsafe { self.rasterize_history_insert_row(app)? };
-            let previous_frame = self.layered_surface.as_ref().ok_or_else(|| {
-                Error::new(
-                    windows::core::HRESULT(0x80004005_u32 as i32),
-                    "The history transition requires the previous layered-window frame",
-                )
-            })?;
+            let first_insert = matches!(
+                transition.event,
+                HistoryMutationEvent::Insert {
+                    index: 0,
+                    previous_count: 0,
+                }
+            );
+            let (previous_pixels, previous_size) =
+                if let Some((pixels, size)) = self.history_content_pixels.as_ref() {
+                    (pixels.as_slice(), *size)
+                } else if first_insert {
+                    (
+                        &[][..],
+                        D2D_SIZE_U {
+                            width: 1,
+                            height: 1,
+                        },
+                    )
+                } else {
+                    return Err(Error::new(
+                        windows::core::HRESULT(0x80004005_u32 as i32),
+                        "The history transition requires the previous Composition snapshot",
+                    ));
+                };
             let scene = self.composition.as_mut().ok_or_else(|| {
                 Error::new(
                     windows::core::HRESULT(0x80004005_u32 as i32),
@@ -874,9 +1202,9 @@ impl Renderer {
             unsafe {
                 scene.history_overlay.capture_and_animate(
                     &scene.compositor,
-                    previous_frame,
+                    previous_pixels,
+                    previous_size,
                     &row_pixels,
-                    body_top + TOP_HEIGHT as f32,
                     body_top,
                     self.dpi,
                     transition,
@@ -895,9 +1223,7 @@ impl Renderer {
                     let _ = scene.history_overlay.hide();
                 }
                 self.history_overlay_failure_transition = Some(transition.started_at);
-                eprintln!(
-                    "Windows UI history composition update failed; using Direct2D fallback: {error}"
-                );
+                log_internal_error("history.composition_update_failed", Some(error.code().0));
                 false
             }
         }
@@ -921,6 +1247,37 @@ impl Renderer {
             } else {
                 0.0
             };
+            self.feedback_composition_enabled = false;
+            if kind == WindowKind::Main {
+                if let Some(scene) = self.composition.as_mut() {
+                    let feedback_state = match &app.phase {
+                        MainPhase::Error { message, .. } => FeedbackState::Error(message),
+                        MainPhase::Timeout { .. } => FeedbackState::Timeout,
+                        _ => FeedbackState::Hidden,
+                    };
+                    match scene.update_feedback(
+                        &self.write_factory,
+                        feedback_state,
+                        app.theme,
+                        body_top,
+                        self.dpi,
+                    ) {
+                        Ok(()) => {
+                            self.feedback_composition_enabled = true;
+                            self.feedback_composition_failure_reported = false;
+                        }
+                        Err(error) => {
+                            if !self.feedback_composition_failure_reported {
+                                log_internal_failure(
+                                    "graphics.feedback_composition_failed",
+                                    &error,
+                                );
+                                self.feedback_composition_failure_reported = true;
+                            }
+                        }
+                    }
+                }
+            }
             let popup_outline = if kind == WindowKind::Main {
                 Some(self.popup_outline(app)?)
             } else {
@@ -931,12 +1288,119 @@ impl Renderer {
             {
                 scene.update_popup_clip(outline, app.arrow_edge, app.arrow_center)?;
             }
-            let history_insert_composition_active = kind == WindowKind::Main
-                && self.prepare_history_overlay(app, body_top, Instant::now());
+            let header_geometry = if kind == WindowKind::Main && self.composition.is_some() {
+                Some(self.composition_header(app)?)
+            } else {
+                None
+            };
+            let composition_header_active = if let (Some(scene), Some(geometry)) =
+                (self.composition.as_mut(), header_geometry.as_ref())
+            {
+                let center = popup_outline_center(app.arrow_center);
+                let colors = header_gradient_colors(app.theme, &app.phase, app.arrow_edge);
+                match scene.update_header_fill(
+                    geometry,
+                    (app.arrow_edge, center.to_bits()),
+                    colors,
+                    body_top,
+                ) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        log_internal_failure("graphics.header_update_failed", &error);
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            let (settings_icon_visible, cancel_icon_visible) = match &app.phase {
+                MainPhase::Ready | MainPhase::Matched { .. } | MainPhase::Error { .. } => {
+                    (true, false)
+                }
+                MainPhase::Starting { .. }
+                | MainPhase::Cancelling { .. }
+                | MainPhase::Listening { .. } => (false, true),
+                MainPhase::NoMatch { .. }
+                | MainPhase::Offline { .. }
+                | MainPhase::Timeout { .. } => (false, false),
+            };
+            self.header_controls_composition_enabled =
+                if let Some(scene) = self.composition.as_mut() {
+                    match scene.update_header_controls(
+                        settings_icon_visible,
+                        cancel_icon_visible,
+                        app.arrow_edge,
+                        body_top,
+                        self.dpi,
+                    ) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            log_internal_failure("graphics.header_controls_failed", &error);
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+            let now = Instant::now();
+            let first_history_insert_fade = app.history_transition.filter(|transition| {
+                matches!(
+                    transition.event,
+                    HistoryMutationEvent::Insert {
+                        index: 0,
+                        previous_count: 0,
+                    }
+                ) && history_first_insert_progress(Some(*transition), now)
+                    .is_some_and(|progress| progress < 1.0)
+            });
+            let composition_skeleton_active = if kind == WindowKind::Main {
+                self.composition
+                    .as_mut()
+                    .map(|scene| {
+                        let visible = app.history.is_empty();
+                        match scene.update_skeleton_visibility(
+                            visible,
+                            first_history_insert_fade,
+                            now,
+                        ) {
+                            Ok(active) => active,
+                            Err(error) => {
+                                log_internal_failure("history.placeholder_update_failed", &error);
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            let (history_rows_ready, history_text_ready) = if kind == WindowKind::Main {
+                let rows_ready = self.prepare_history_rows_overlay(app, body_top, now);
+                let text_ready = self.prepare_history_text_overlay(app, now);
+                (rows_ready, text_ready)
+            } else {
+                (false, false)
+            };
+            if history_rows_ready != history_text_ready {
+                if let Some(scene) = self.composition.as_mut() {
+                    if history_rows_ready {
+                        let _ = scene.history_rows.hide();
+                    }
+                    if history_text_ready {
+                        let _ = scene.history_text_overlay.hide();
+                    }
+                }
+            }
+            let history_rows_composition_active = history_rows_ready && history_text_ready;
+            self.history_rows_composition_enabled = history_rows_composition_active;
+            self.history_text_composition_enabled = history_rows_composition_active;
+            let history_insert_composition_active =
+                kind == WindowKind::Main && self.prepare_history_overlay(app, body_top, now);
             let history_scroll_composition_active =
                 kind == WindowKind::Main && self.prepare_history_scroll_overlay(app, body_top);
-            let history_composition_active =
-                history_insert_composition_active || history_scroll_composition_active;
+            let history_composition_active = history_rows_composition_active
+                || history_insert_composition_active
+                || history_scroll_composition_active;
             let panel_top = if kind == WindowKind::Main {
                 match &app.phase {
                     MainPhase::Matched { .. }
@@ -961,7 +1425,10 @@ impl Renderer {
                             Ok(()) => self.result_panel_bitmap_failure_key = None,
                             Err(error) => {
                                 self.result_panel_bitmap_failure_key = Some(key.clone());
-                                eprintln!("Windows UI result card bitmap cache failed: {error}");
+                                log_internal_error(
+                                    "result.bitmap_cache_failed",
+                                    Some(error.code().0),
+                                );
                             }
                         }
                     }
@@ -984,7 +1451,6 @@ impl Renderer {
                 && self.result_overlay_failure_key.is_some()
                 && (panel_top.is_none()
                     || self.composition.is_none()
-                    || self.layered_surface.is_none()
                     || !result_overlay_failure_matches(
                         self.result_overlay_failure_key.as_ref(),
                         overlay_key.as_ref(),
@@ -1000,10 +1466,21 @@ impl Renderer {
                 );
             let composition_cache_ready = COMPOSITION_RESULT_CARD_ENABLED
                 && self.composition.is_some()
-                && self.layered_surface.is_some()
                 && result_panel_pixels.is_some()
                 && panel_top.is_some()
                 && !overlay_failure_latched;
+            let composition_frame_fallback = composition_frame_fallback_required(
+                &app.phase,
+                !app.history.is_empty(),
+                first_history_insert_fade.is_some(),
+                composition_header_active,
+                self.header_controls_composition_enabled,
+                composition_skeleton_active,
+                history_composition_active,
+                self.status_text_composition_enabled,
+                self.feedback_composition_enabled,
+                panel_top.is_none() || composition_cache_ready,
+            );
             let composition_cache_hit = composition_cache_ready
                 && overlay_key
                     .as_ref()
@@ -1011,45 +1488,27 @@ impl Renderer {
             // The Composition surface contains the unmasked card pixels; the
             // shared scene root supplies the popup's outer antialiased clip.
             let result_panel_draw_top = result_panel_draw_top(panel_top, composition_cache_ready);
-            self.target.BeginDraw();
-            let clear = d2d_color(0, 0, 0, 0.0);
-            self.target.Clear(Some(&clear));
-            let popup_layer_parameters = if kind == WindowKind::Main {
-                Some(windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS {
-                    contentBounds: rect(0.0, 0.0, CONTENT_WIDTH as f32, MAIN_WINDOW_HEIGHT as f32),
-                    geometricMask: std::mem::ManuallyDrop::new(popup_outline.clone()),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: windows_numerics::Matrix3x2 {
-                        M11: 1.0,
-                        M22: 1.0,
-                        ..Default::default()
-                    },
-                    opacity: 1.0,
-                    opacityBrush: std::mem::ManuallyDrop::new(None),
-                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
-                })
-            } else {
-                None
-            };
-            if let (Some(parameters), Some(layer)) =
-                (popup_layer_parameters.as_ref(), self.popup_layer.as_ref())
-            {
-                self.target.PushLayer(parameters, layer);
+            if let Some(scene) = self.composition.as_mut() {
+                scene.set_base_frame_visible(composition_frame_fallback)?;
             }
-            let draw_result = match kind {
-                WindowKind::Main => self.draw_main(
-                    app,
-                    result_panel_draw_top,
-                    history_insert_composition_active,
-                    history_scroll_composition_active,
-                    result_panel_bitmap.as_ref(),
-                ),
-            };
-            if popup_layer_parameters.is_some() {
-                self.target.PopLayer();
+            if composition_frame_fallback {
+                self.draw_on_composition_frame(|renderer| {
+                    let clear = d2d_color(0, 0, 0, 0.0);
+                    renderer.target.Clear(Some(&clear));
+                    let draw_result = match kind {
+                        WindowKind::Main => renderer.draw_main(
+                            app,
+                            composition_header_active,
+                            composition_skeleton_active,
+                            result_panel_draw_top,
+                            history_insert_composition_active,
+                            history_scroll_composition_active,
+                            result_panel_bitmap.as_ref(),
+                        ),
+                    };
+                    draw_result
+                })?;
             }
-            draw_result?;
-            self.target.EndDraw(None, None)?;
             if kind == WindowKind::Main {
                 let mut overlay_error = None;
                 let mut overlay_update_failed = false;
@@ -1071,6 +1530,7 @@ impl Renderer {
                             panel_top,
                             body_top,
                             self.dpi,
+                            app.arrow_edge,
                             overlay_motion.as_ref(),
                             overlay_motion_changed,
                         )
@@ -1081,6 +1541,7 @@ impl Renderer {
                             None,
                             body_top,
                             self.dpi,
+                            app.arrow_edge,
                             None,
                             overlay_motion_changed,
                         )
@@ -1106,10 +1567,9 @@ impl Renderer {
                             }
                         }
                         Err(error) => {
-                            // The cached Composition surface failed to update.
-                            // Redraw the current frame into the layered D2D target
-                            // below so the card stays visible while the fallback
-                            // path is active.
+                            // The cached card surface failed to update. Redraw
+                            // the card into the Composition base frame so it
+                            // stays visible while the fallback path is active.
                             let _ = scene.result_overlay.hide();
                             self.result_overlay_content_key = None;
                             self.result_overlay_failure_key = overlay_key.clone();
@@ -1118,8 +1578,7 @@ impl Renderer {
                             overlay_error = Some(error);
                         }
                     }
-                    // The layered D2D fallback is behind the desktop Composition
-                    // tree. Clip tagging visuals at the card's moving top edge;
+                    // Clip tagging visuals at the fallback card's moving top edge;
                     // hiding the full group made the gear and button disappear
                     // until the card had completely left the header.
                     let fallback_panel_top = if COMPOSITION_RESULT_CARD_ENABLED {
@@ -1145,9 +1604,11 @@ impl Renderer {
                     self.result_overlay_failure_key = None;
                     self.result_overlay_motion_key = None;
                 }
-                if overlay_update_failed && self.layered_surface.is_some() {
+                if overlay_update_failed {
                     self.redraw_main_dynamic_fallback(
                         app,
+                        composition_header_active,
+                        composition_skeleton_active,
                         panel_top,
                         history_insert_composition_active,
                         history_scroll_composition_active,
@@ -1155,68 +1616,92 @@ impl Renderer {
                 }
                 if let Some(error) = overlay_error {
                     if !self.result_overlay_failure_reported {
-                        eprintln!(
-                            "Windows UI result overlay update failed; using D2D fallback: {error}"
-                        );
+                        log_internal_error("result.overlay_update_failed", Some(error.code().0));
                         self.result_overlay_failure_reported = true;
                     }
                 } else {
                     self.result_overlay_failure_reported = false;
                 }
             }
-            if let Some(surface) = self.layered_surface.as_ref() {
-                surface.present(app.main_hwnd, app.popup_opacity)?;
-            }
-            Ok(history_composition_active)
+            Ok(history_composition_active
+                && (first_history_insert_fade.is_none() || composition_skeleton_active))
         }
     }
 
+    /// Draw a full UI frame directly into the CompositionDrawingSurface.
+    /// The returned device context is valid only until the paired EndDraw.
+    ///
+    /// # Safety
+    /// Must run on the Composition scene's owning UI STA.
+    #[deny(unsafe_op_in_unsafe_fn)]
+    unsafe fn draw_on_composition_frame(
+        &mut self,
+        draw: impl FnOnce(&mut Self) -> windows::core::Result<()>,
+    ) -> windows::core::Result<()> {
+        let drawing = self.composition.as_ref().ok_or_else(|| {
+            Error::new(
+                windows::core::HRESULT(0x80004005u32 as i32),
+                "The analysis UI has no Composition drawing surface",
+            )
+        })?;
+        // SAFETY: Composition drawing is performed on the scene's creating UI STA.
+        let drawing = unsafe { drawing.begin_frame_draw()? };
+        let context = drawing.context();
+        unsafe {
+            context.SetDpi(self.dpi as f32, self.dpi as f32);
+            let offset = drawing.offset();
+            let pixels_to_dips = 96.0 / self.dpi as f32;
+            context.SetTransform(&Matrix3x2 {
+                M11: 1.0,
+                M22: 1.0,
+                M31: offset.x as f32 * pixels_to_dips,
+                M32: offset.y as f32 * pixels_to_dips,
+                ..Default::default()
+            });
+            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
+        let previous_target = self.target.clone();
+        self.target = context.cast()?;
+        let draw_result = draw(self);
+        self.target = previous_target;
+        // SAFETY: This method owns the successful BeginDraw and closes the
+        // surface before returning or propagating a rendering error.
+        let end_result = unsafe { drawing.end() };
+        draw_result?;
+        end_result
+    }
+
     unsafe fn redraw_main_dynamic_fallback(
-        &self,
+        &mut self,
         app: &AppState,
+        composition_header_active: bool,
+        composition_skeleton_active: bool,
         panel_top: Option<f32>,
         history_insert_composition_active: bool,
         history_scroll_composition_active: bool,
     ) -> windows::core::Result<()> {
-        // SAFETY: Called synchronously while the layered Direct2D target is
-        // owned by this renderer on the UI thread.
+        // SAFETY: This runs synchronously on the renderer's owning UI thread.
         unsafe {
-            self.target.BeginDraw();
-            let clear = d2d_color(0, 0, 0, 0.0);
-            self.target.Clear(Some(&clear));
-            let parameters = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS {
-                contentBounds: rect(0.0, 0.0, CONTENT_WIDTH as f32, MAIN_WINDOW_HEIGHT as f32),
-                geometricMask: std::mem::ManuallyDrop::new(Some(self.popup_outline(app)?)),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: windows_numerics::Matrix3x2 {
-                    M11: 1.0,
-                    M22: 1.0,
-                    ..Default::default()
-                },
-                opacity: 1.0,
-                opacityBrush: std::mem::ManuallyDrop::new(None),
-                layerOptions: D2D1_LAYER_OPTIONS_NONE,
-            };
-            if let Some(layer) = self.popup_layer.as_ref() {
-                self.target.PushLayer(&parameters, layer);
+            if let Some(scene) = self.composition.as_mut() {
+                scene.set_base_frame_visible(true)?;
             }
             let result_panel_bitmap = self
                 .result_overlay_content_key(app, app.arrow_edge)
                 .and_then(|key| self.cached_result_panel_bitmap(&key))
                 .cloned();
-            let draw_result = self.draw_main(
-                app,
-                panel_top,
-                history_insert_composition_active,
-                history_scroll_composition_active,
-                result_panel_bitmap.as_ref(),
-            );
-            if self.popup_layer.is_some() {
-                self.target.PopLayer();
-            }
-            draw_result?;
-            self.target.EndDraw(None, None)?;
-            Ok(())
+            self.draw_on_composition_frame(|renderer| {
+                let clear = d2d_color(0, 0, 0, 0.0);
+                renderer.target.Clear(Some(&clear));
+                renderer.draw_main(
+                    app,
+                    composition_header_active,
+                    composition_skeleton_active,
+                    panel_top,
+                    history_insert_composition_active,
+                    history_scroll_composition_active,
+                    result_panel_bitmap.as_ref(),
+                )
+            })
         }
     }
 
@@ -1235,6 +1720,7 @@ impl Renderer {
             match scene.update(snapshot) {
                 Ok(()) => self.status_text_composition_enabled = true,
                 Err(error) => {
+                    let _ = scene.hide_status_text();
                     self.status_text_composition_enabled = false;
                     return Err(error);
                 }
@@ -1351,9 +1837,12 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // These flags and snapshots describe independent overlay states for one draw pass.
     unsafe fn draw_main(
         &self,
         app: &AppState,
+        composition_header_active: bool,
+        composition_skeleton_active: bool,
         result_panel_draw_top: Option<f32>,
         history_insert_composition_active: bool,
         history_scroll_composition_active: bool,
@@ -1376,82 +1865,90 @@ impl Renderer {
                 &self.palette.black
             };
 
-            self.target.FillRectangle(
-                &rect(0.0, 0.0, CONTENT_WIDTH as f32, MAIN_WINDOW_HEIGHT as f32),
-                bg,
-            );
-            match app.phase {
-                // UI-156: the tagging view owns this gradient from its initial
-                // Ready state onward. Listening and Auto use the same colors;
-                // result and NoMatch panels are separate overlays below.
-                MainPhase::Ready
-                | MainPhase::Starting { .. }
-                | MainPhase::Cancelling { .. }
-                | MainPhase::Error { .. }
-                | MainPhase::Timeout { .. }
-                | MainPhase::Matched { .. } => {
-                    if header_fill_scope(app.arrow_edge) == HeaderFillScope::HeaderAndArrow {
-                        self.fill_gradient_geometry(
-                            &self.popup_header(app)?,
-                            &self.palette.listening,
-                            body_top,
-                        )?;
-                    } else {
-                        self.fill_gradient_rect(
-                            &rect(
-                                0.0,
+            // Composition supplies the rounded popup fill below this
+            // transparent frame. Preserve the Direct2D fill only when the
+            // Composition scene could not be created, so the fallback remains
+            // opaque and visually complete.
+            if self.composition.is_none() {
+                self.target.FillRectangle(
+                    &rect(0.0, 0.0, CONTENT_WIDTH as f32, MAIN_WINDOW_HEIGHT as f32),
+                    bg,
+                );
+            }
+            if !composition_header_active {
+                match app.phase {
+                    // UI-156: the tagging view owns this gradient from its initial
+                    // Ready state onward. Listening and Auto use the same colors;
+                    // result and NoMatch panels are separate overlays below.
+                    MainPhase::Ready
+                    | MainPhase::Starting { .. }
+                    | MainPhase::Cancelling { .. }
+                    | MainPhase::Error { .. }
+                    | MainPhase::Timeout { .. }
+                    | MainPhase::Matched { .. } => {
+                        if header_fill_scope(app.arrow_edge) == HeaderFillScope::HeaderAndArrow {
+                            self.fill_gradient_geometry(
+                                &self.popup_header(app)?,
+                                &self.palette.listening,
                                 body_top,
-                                CONTENT_WIDTH as f32,
-                                body_top + TOP_HEIGHT as f32,
-                            ),
-                            &self.palette.listening_bottom,
-                            body_top,
-                        )?;
+                            )?;
+                        } else {
+                            self.fill_gradient_rect(
+                                &rect(
+                                    0.0,
+                                    body_top,
+                                    CONTENT_WIDTH as f32,
+                                    body_top + TOP_HEIGHT as f32,
+                                ),
+                                &self.palette.listening_bottom,
+                                body_top,
+                            )?;
+                        }
                     }
-                }
-                MainPhase::Listening { .. } => {
-                    if header_fill_scope(app.arrow_edge) == HeaderFillScope::HeaderAndArrow {
-                        self.fill_gradient_geometry(
-                            &self.popup_header(app)?,
-                            &self.palette.listening,
-                            body_top,
-                        )?;
-                    } else {
-                        self.fill_gradient_rect(
-                            &rect(
-                                0.0,
+                    MainPhase::Listening { .. } => {
+                        if header_fill_scope(app.arrow_edge) == HeaderFillScope::HeaderAndArrow {
+                            self.fill_gradient_geometry(
+                                &self.popup_header(app)?,
+                                &self.palette.listening,
                                 body_top,
-                                CONTENT_WIDTH as f32,
-                                body_top + TOP_HEIGHT as f32,
-                            ),
-                            &self.palette.listening_bottom,
-                            body_top,
-                        )?;
+                            )?;
+                        } else {
+                            self.fill_gradient_rect(
+                                &rect(
+                                    0.0,
+                                    body_top,
+                                    CONTENT_WIDTH as f32,
+                                    body_top + TOP_HEIGHT as f32,
+                                ),
+                                &self.palette.listening_bottom,
+                                body_top,
+                            )?;
+                        }
                     }
-                }
-                MainPhase::NoMatch { .. } | MainPhase::Offline { .. } => {
-                    let result_gradient = if app.arrow_edge == ArrowEdge::Top {
-                        &self.palette.result_top
-                    } else {
-                        &self.palette.result_bottom
-                    };
-                    if header_fill_scope(app.arrow_edge) == HeaderFillScope::HeaderAndArrow {
-                        self.fill_gradient_geometry(
-                            &self.popup_header(app)?,
-                            result_gradient,
-                            body_top,
-                        )?;
-                    } else {
-                        self.fill_gradient_rect(
-                            &rect(
-                                0.0,
+                    MainPhase::NoMatch { .. } | MainPhase::Offline { .. } => {
+                        let result_gradient = if app.arrow_edge == ArrowEdge::Top {
+                            &self.palette.result_top
+                        } else {
+                            &self.palette.result_bottom
+                        };
+                        if header_fill_scope(app.arrow_edge) == HeaderFillScope::HeaderAndArrow {
+                            self.fill_gradient_geometry(
+                                &self.popup_header(app)?,
+                                result_gradient,
                                 body_top,
-                                CONTENT_WIDTH as f32,
-                                body_top + TOP_HEIGHT as f32,
-                            ),
-                            result_gradient,
-                            body_top,
-                        )?;
+                            )?;
+                        } else {
+                            self.fill_gradient_rect(
+                                &rect(
+                                    0.0,
+                                    body_top,
+                                    CONTENT_WIDTH as f32,
+                                    body_top + TOP_HEIGHT as f32,
+                                ),
+                                result_gradient,
+                                body_top,
+                            )?;
+                        }
                     }
                 }
             }
@@ -1470,11 +1967,13 @@ impl Renderer {
             );
             let now = Instant::now();
             if app.history.is_empty() {
-                self.draw_skeleton(history_rect);
-            } else if let Some(progress) =
-                history_first_insert_progress(app.history_transition, now)
-            {
-                self.draw_skeleton_with_opacity(history_rect, 1.0 - progress);
+                if !composition_skeleton_active {
+                    self.draw_skeleton(history_rect);
+                }
+            } else if !composition_skeleton_active {
+                if let Some(progress) = history_first_insert_progress(app.history_transition, now) {
+                    self.draw_skeleton_with_opacity(history_rect, 1.0 - progress);
+                }
             }
             self.draw_history(
                 app,
@@ -1510,9 +2009,10 @@ impl Renderer {
                         self.with_result_header_clip(body_top, || {
                             if let Some(bitmap) = result_panel_bitmap {
                                 self.draw_result_panel_bitmap(bitmap, top);
+                                self.draw_result_close_icon(top, app.arrow_edge);
                                 Ok(())
                             } else {
-                                self.draw_result_panel(app, track, top, app.arrow_edge)
+                                self.draw_result_panel(app, track, top, app.arrow_edge, true)
                             }
                         })?;
                     }
@@ -1522,9 +2022,10 @@ impl Renderer {
                         self.with_result_header_clip(body_top, || {
                             if let Some(bitmap) = result_panel_bitmap {
                                 self.draw_result_panel_bitmap(bitmap, top);
+                                self.draw_result_close_icon(top, app.arrow_edge);
                                 Ok(())
                             } else {
-                                self.draw_no_match_panel(top, false, app.arrow_edge)
+                                self.draw_no_match_panel(top, false, app.arrow_edge, true)
                             }
                         })?;
                     }
@@ -1534,18 +2035,25 @@ impl Renderer {
                         self.with_result_header_clip(body_top, || {
                             if let Some(bitmap) = result_panel_bitmap {
                                 self.draw_result_panel_bitmap(bitmap, top);
+                                self.draw_result_close_icon(top, app.arrow_edge);
                                 Ok(())
                             } else {
-                                self.draw_no_match_panel(top, true, app.arrow_edge)
+                                self.draw_no_match_panel(top, true, app.arrow_edge, true)
                             }
                         })?;
                     }
                 }
                 MainPhase::Error { ref message, .. } => {
                     self.draw_ready(app, body_top);
-                    self.draw_error_banner(message, body_top);
+                    if !self.feedback_composition_enabled {
+                        self.draw_error_banner(message, body_top);
+                    }
                 }
-                MainPhase::Timeout { .. } => self.draw_timeout_dialog(body_top),
+                MainPhase::Timeout { .. } => {
+                    if !self.feedback_composition_enabled {
+                        self.draw_timeout_dialog(body_top);
+                    }
+                }
             }
             Ok(())
         }
@@ -1629,6 +2137,27 @@ impl Renderer {
                 };
             *self.popup_header.borrow_mut() = Some((key.0, key.1, header_with_arrow.clone()));
             Ok(header_with_arrow)
+        }
+    }
+
+    #[deny(unsafe_op_in_unsafe_fn)]
+    unsafe fn composition_header(&self, app: &AppState) -> windows::core::Result<ID2D1Geometry> {
+        // SAFETY: Both cached geometries and the factory belong to this
+        // renderer on its creating UI thread; the returned COM reference owns
+        // the completed intersection geometry.
+        unsafe {
+            let center = popup_outline_center(app.arrow_center);
+            let key = (app.arrow_edge, center.to_bits());
+            if let Some((edge, center_bits, geometry)) = self.composition_header.borrow().as_ref() {
+                if *edge == key.0 && *center_bits == key.1 {
+                    return Ok(geometry.clone());
+                }
+            }
+            let header = self.popup_header(app)?;
+            let outline = self.popup_outline(app)?;
+            let geometry = self.combine_geometry(&header, &outline, D2D1_COMBINE_MODE_INTERSECT)?;
+            *self.composition_header.borrow_mut() = Some((key.0, key.1, geometry.clone()));
+            Ok(geometry)
         }
     }
 
@@ -1778,6 +2307,9 @@ impl Renderer {
     unsafe fn draw_capture_pending(&self, body_top: f32, mode: CaptureMode, cancelling: bool) {
         // SAFETY: Draw into this renderer's active target with owned text and brush resources.
         unsafe {
+            if self.status_text_composition_enabled {
+                return;
+            }
             let key = if cancelling {
                 UiTextKey::Cancelling
             } else {
@@ -1807,6 +2339,9 @@ impl Renderer {
         // SAFETY: The target and cached close icon are live COM resources owned
         // by this renderer and used on its UI thread.
         unsafe {
+            if self.header_controls_composition_enabled {
+                return;
+            }
             let [left, top, right, bottom] = native_icon_layout(body_top, edge).cancel_visual;
             let destination = rect(left, top, right, bottom);
             self.target.DrawBitmap(
@@ -1824,6 +2359,9 @@ impl Renderer {
         // SAFETY: The target and cached settings icon are live COM resources
         // owned by this renderer and used on its UI thread.
         unsafe {
+            if self.header_controls_composition_enabled {
+                return;
+            }
             let [left, top, right, bottom] = native_icon_layout(body_top, edge).settings_visual;
             let destination = rect(left, top, right, bottom);
             self.target.DrawBitmap(
@@ -2078,13 +2616,12 @@ impl Renderer {
         // SAFETY: The active D2D target and all row resources belong to this
         // UI-thread renderer; AppState/history are borrowed for the draw only.
         unsafe {
-            // Render the history rows through exactly one path at a time. Drawing
-            // Direct2D rows under the moving Composition rows creates doubled,
-            // vertically offset text/artwork while the two clocks are sampled at
-            // different frame times. The base history background remains in the
-            // D2D frame; Composition owns the rows whenever its scroll surface is
-            // active. If surface preparation fails, the caller leaves this false
-            // and Direct2D renders the complete list as the fallback.
+            // Render settled rows into the base frame. The dedicated Composition
+            // surface owns only an active scroll or insertion transition, so an
+            // invisible/stale overlay can never make hit-testable rows disappear.
+            if self.history_rows_composition_enabled {
+                return Ok(());
+            }
             if scroll_composition_active
                 || (insert_composition_active && app.history_transition.is_some())
             {
@@ -2103,7 +2640,13 @@ impl Renderer {
                 {
                     continue;
                 }
-                self.draw_history_row(app, index, track, top)?;
+                self.draw_history_row(
+                    app,
+                    index,
+                    track,
+                    top,
+                    self.history_text_composition_enabled,
+                )?;
             }
             Ok(())
         }
@@ -2116,6 +2659,7 @@ impl Renderer {
         index: usize,
         track: &Track,
         top: f32,
+        suppress_text: bool,
     ) -> windows::core::Result<()> {
         // SAFETY: Track/AppState strings and artwork remain live during the
         // synchronous D2D calls, and all target/brush resources are renderer-owned.
@@ -2139,7 +2683,9 @@ impl Renderer {
             };
             self.target
                 .FillRoundedRectangle(&artwork, &self.palette.result_top);
-            if !self.draw_track_artwork(app, track, history_artwork_frame(top), 65.0) {
+            let artwork_drawn =
+                self.draw_track_artwork(app, track, history_artwork_frame(top), 65.0);
+            if !suppress_text && !artwork_drawn {
                 self.text(
                     "\u{266b}",
                     history_artwork_frame(top),
@@ -2147,24 +2693,26 @@ impl Renderer {
                     &self.palette.white_ink,
                 );
             }
-            self.text(
-                &track.title,
-                text_rects.title,
-                &self.text.styles.title,
-                &self.palette.title,
-            );
-            self.text(
-                &track.artist,
-                text_rects.artist,
-                &self.text.styles.subtitle,
-                &self.palette.subtitle,
-            );
-            self.text(
-                &track.recognized_date_label,
-                text_rects.date,
-                &self.text.styles.date,
-                &self.palette.subtitle,
-            );
+            if !suppress_text {
+                self.text(
+                    &track.title,
+                    text_rects.title,
+                    &self.text.styles.title,
+                    &self.palette.title,
+                );
+                self.text(
+                    &track.artist,
+                    text_rects.artist,
+                    &self.text.styles.subtitle,
+                    &self.palette.subtitle,
+                );
+                self.text(
+                    &track.recognized_date_label,
+                    text_rects.date,
+                    &self.text.styles.date,
+                    &self.palette.subtitle,
+                );
+            }
             self.fill_rect(
                 rect(10.0, top + 88.0, 370.0, top + HISTORY_ROW_HEIGHT),
                 &self.palette.separator,
@@ -2199,49 +2747,16 @@ impl Renderer {
         index: usize,
         track: &Track,
     ) -> windows::core::Result<Vec<u8>> {
-        // SAFETY: Both DC surfaces and the D2D target are owned by this renderer;
-        // the temporary surface remains alive through rendering and pixel copy.
+        let scale = composition_scale_for_dpi(self.dpi);
+        let size = D2D_SIZE_U {
+            width: (CONTENT_WIDTH as f32 * scale).ceil() as u32,
+            height: (HISTORY_ROW_PITCH * scale).ceil() as u32,
+        };
+        // SAFETY: The UI thread owns all renderer and Composition resources.
         unsafe {
-            let dc_target = self.dc_target.as_ref().ok_or_else(|| {
-                Error::new(
-                    windows::core::HRESULT(0x80004005_u32 as i32),
-                    "The history row requires a Direct2D DC render target",
-                )
-            })?;
-            let main_surface = self.layered_surface.as_ref().ok_or_else(|| {
-                Error::new(
-                    windows::core::HRESULT(0x80004005_u32 as i32),
-                    "The history row requires a layered main-window surface",
-                )
-            })?;
-            let scale = composition_scale_for_dpi(self.dpi);
-            let width = (CONTENT_WIDTH as f32 * scale).ceil() as u32;
-            let height = (HISTORY_ROW_PITCH * scale).ceil() as u32;
-            let offscreen = LayeredSurface::new(width, height)?;
-            let offscreen_bounds = RECT {
-                left: 0,
-                top: 0,
-                right: width as i32,
-                bottom: height as i32,
-            };
-            dc_target.BindDC(offscreen.dc, &offscreen_bounds)?;
-            self.target.BeginDraw();
-            self.target.Clear(Some(&d2d_color(0, 0, 0, 0.0)));
-            let draw_result = self.draw_history_row(app, index, track, 0.0);
-            let end_result = self.target.EndDraw(None, None);
-            let main_bounds = RECT {
-                left: 0,
-                top: 0,
-                right: main_surface.size.width as i32,
-                bottom: main_surface.size.height as i32,
-            };
-            let restore_result = dc_target.BindDC(main_surface.dc, &main_bounds);
-            draw_result?;
-            end_result?;
-            restore_result?;
-
-            let pixels = offscreen.pixel_bytes();
-            Ok(pixels.to_vec())
+            self.rasterize_on_composition_device(size, |renderer| {
+                renderer.draw_history_row(app, index, track, 0.0, false)
+            })
         }
     }
 
@@ -2252,67 +2767,31 @@ impl Renderer {
         origin_offset: f32,
         content_height: f32,
     ) -> windows::core::Result<(Vec<u8>, D2D_SIZE_U)> {
-        // SAFETY: The target and layered surfaces belong to this UI-thread
-        // renderer. The temporary buffer remains alive while its pixels are read.
-        unsafe {
-            let dc_target = self.dc_target.as_ref().ok_or_else(|| {
-                Error::new(
-                    windows::core::HRESULT(0x80004005_u32 as i32),
-                    "The history scroll snapshot requires a Direct2D DC render target",
-                )
-            })?;
-            let main_surface = self.layered_surface.as_ref().ok_or_else(|| {
-                Error::new(
-                    windows::core::HRESULT(0x80004005_u32 as i32),
-                    "The history scroll snapshot requires the main layered surface",
-                )
-            })?;
-            let scale = composition_scale_for_dpi(self.dpi);
-            let size = D2D_SIZE_U {
-                width: (CONTENT_WIDTH as f32 * scale).ceil().max(1.0) as u32,
-                height: (content_height * scale).ceil().max(1.0) as u32,
-            };
-            let offscreen = LayeredSurface::new(size.width, size.height)?;
-            let offscreen_bounds = RECT {
-                left: 0,
-                top: 0,
-                right: size.width as i32,
-                bottom: size.height as i32,
-            };
-            dc_target.BindDC(offscreen.dc, &offscreen_bounds)?;
-            self.target.BeginDraw();
-            self.target.Clear(Some(&d2d_color(0, 0, 0, 0.0)));
-            let visible_end = origin_offset + content_height;
-            let first = (origin_offset.max(0.0) / HISTORY_ROW_PITCH).floor() as usize;
-            let last = (visible_end.max(0.0) / HISTORY_ROW_PITCH)
-                .ceil()
-                .min(app.history.len() as f32) as usize;
-            let draw_result = (|| -> windows::core::Result<()> {
+        let scale = composition_scale_for_dpi(self.dpi);
+        let size = D2D_SIZE_U {
+            width: (CONTENT_WIDTH as f32 * scale).ceil().max(1.0) as u32,
+            height: (content_height * scale).ceil().max(1.0) as u32,
+        };
+        let visible_end = origin_offset + content_height;
+        let first = (origin_offset.max(0.0) / HISTORY_ROW_PITCH).floor() as usize;
+        let last = (visible_end.max(0.0) / HISTORY_ROW_PITCH)
+            .ceil()
+            .min(app.history.len() as f32) as usize;
+        // SAFETY: The UI thread owns all renderer and Composition resources.
+        let pixels = unsafe {
+            self.rasterize_on_composition_device(size, |renderer| {
                 for index in first..last {
                     let track = &app.history[index];
                     let row_top = index as f32 * HISTORY_ROW_PITCH - origin_offset;
                     if row_top + HISTORY_ROW_HEIGHT < 0.0 || row_top > content_height {
                         continue;
                     }
-                    self.draw_history_row(app, index, track, row_top)?;
+                    renderer.draw_history_row(app, index, track, row_top, false)?;
                 }
                 Ok(())
-            })();
-            let end_result = self.target.EndDraw(None, None);
-            let main_bounds = RECT {
-                left: 0,
-                top: 0,
-                right: main_surface.size.width as i32,
-                bottom: main_surface.size.height as i32,
-            };
-            let restore_result = dc_target.BindDC(main_surface.dc, &main_bounds);
-            draw_result?;
-            end_result?;
-            restore_result?;
-
-            let pixels = offscreen.pixel_bytes();
-            Ok((pixels.to_vec(), size))
-        }
+            })?
+        };
+        Ok((pixels, size))
     }
 
     unsafe fn draw_result_panel(
@@ -2321,6 +2800,7 @@ impl Renderer {
         track: &Track,
         top: f32,
         edge: ArrowEdge,
+        draw_close_icon: bool,
     ) -> windows::core::Result<()> {
         // SAFETY: The caller is inside an active UI-thread draw pass and all
         // drawing resources are owned by this renderer or borrowed for this pass.
@@ -2336,7 +2816,7 @@ impl Renderer {
                 .text
                 .result_details_metrics(&self.write_factory, track)?;
             let detail_rects =
-                result_details_rects(top, details.title_height, details.artist_height);
+                result_details_rects(top, edge, details.title_height, details.artist_height);
             // The image view is 150×150pt and clips at radius5. The native
             // placeholder has its own centered 131pt intrinsic image size and
             // alpha, so do not paint an opaque square under it.
@@ -2344,6 +2824,14 @@ impl Renderer {
             if !self.draw_track_artwork(app, track, artwork_frame, 150.0) {
                 self.draw_fallback_match_artwork(app.theme, artwork_frame);
             }
+            let details_clip = rect(
+                detail_rects.title.left,
+                artwork_frame.top,
+                detail_rects.title.right,
+                artwork_frame.bottom,
+            );
+            self.target
+                .PushAxisAlignedClip(&details_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             self.text(
                 &track.title,
                 detail_rects.title,
@@ -2356,7 +2844,10 @@ impl Renderer {
                 &self.text.styles.result_artist,
                 &self.palette.result_label,
             );
-            self.draw_result_close_icon(top, edge);
+            self.target.PopAxisAlignedClip();
+            if draw_close_icon {
+                self.draw_result_close_icon(top, edge);
+            }
             Ok(())
         }
     }
@@ -2381,6 +2872,7 @@ impl Renderer {
         top: f32,
         offline: bool,
         edge: ArrowEdge,
+        draw_close_icon: bool,
     ) -> windows::core::Result<()> {
         // SAFETY: The caller is inside an active UI-thread draw pass and the
         // target's brushes/text formats remain owned by this renderer.
@@ -2418,7 +2910,9 @@ impl Renderer {
                 &self.text.styles.button,
                 &self.palette.white_ink,
             );
-            self.draw_result_close_icon(top, edge);
+            if draw_close_icon {
+                self.draw_result_close_icon(top, edge);
+            }
             Ok(())
         }
     }

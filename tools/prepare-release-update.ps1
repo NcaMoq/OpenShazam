@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root 'dist\windows-x64'
-$installer = Join-Path $dist "Shazam-Setup-$Version-x64.exe"
+$installer = Join-Path $dist "OpenShazam-Setup-$Version-x64.exe"
 $manifest = Join-Path $dist 'OpenShazam-update.json'
 $signature = "$manifest.sig"
 
@@ -37,7 +37,7 @@ try {
     }
     else {
         [Environment]::SetEnvironmentVariable($signingKeyEnvironmentName, $null, 'Process')
-        & cargo +1.85.0 build --locked --release -p openshazam-update --bin openshazam-update-tool
+        & cargo +1.89.0 build --locked --release -p openshazam-update --bin openshazam-update-tool
         if ($LASTEXITCODE -ne 0) { throw "Ed25519 manifest tool build failed with exit code $LASTEXITCODE." }
     }
     if (-not (Test-Path -LiteralPath $updateTool -PathType Leaf)) {

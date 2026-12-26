@@ -192,7 +192,7 @@ pub(super) fn result_panel_top_at(phase: &MainPhase, body_top: f32, now: Instant
     };
     if let Some(returned_at) = returned_to_ready_at {
         // Freeze the entry position at the close event. Advancing the entry
-        // clock during exit makes the D2D fallback drift away from the
+        // clock during exit makes the base-frame fallback drift away from the
         // Composition track when a NoMatch card is closed mid-entry.
         let from_offset =
             -(1.0 - result_card_progress(entered_at, returned_at)) * TOP_HEIGHT as f32;

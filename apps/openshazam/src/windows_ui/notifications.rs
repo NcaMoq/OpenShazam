@@ -4,6 +4,7 @@
 
 use std::{collections::VecDeque, mem::size_of};
 
+use super::internal_log::log_internal_error;
 use super::{
     ui_language, AppState, ArtworkPixels, PendingUpdateResult, Track, UiLanguage, TRAY_ICON_GUID,
     TRAY_ICON_ID,
@@ -41,14 +42,12 @@ pub(super) fn notify_hidden_match(
             |pixels| match create_notification_icon(pixels, notification_dpi) {
                 Ok(icon) => Some(icon),
                 Err(error) => {
-                    eprintln!("OpenShazam could not create notification artwork icon: {error}");
+                    let _ = error;
+                    log_internal_error("notification.artwork_icon_create_failed", None);
                     None
                 }
             },
         );
-    if artwork.is_none() {
-        eprintln!("OpenShazam notification artwork unavailable; using the system information icon");
-    }
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: app.main_hwnd,
@@ -118,7 +117,7 @@ pub(super) fn notify_update_result(
         // matching queue slot so it cannot release a later artwork icon.
         queue_balloon_icon(owned_balloon_icons, None);
     } else {
-        eprintln!("OpenShazam could not show the update result notification.");
+        log_internal_error("notification.update_result_show_failed", None);
     }
 }
 

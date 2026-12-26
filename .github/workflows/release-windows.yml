@@ -116,13 +116,13 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: Shazam-Windows-x64-validation
+          name: OpenShazam-Windows-x64-validation
           path: .
       - name: Verify the CI-validated Windows build inputs
         shell: pwsh
         run: |
           $requiredFiles = @(
-            'dist/windows-x64/openshazam.exe',
+            'dist/windows-x64/OpenShazam.exe',
             'dist/windows-x64/OpenShazam.SettingsHost.dll',
             'dist/windows-x64/THIRD-PARTY-NOTICES.txt',
             'dist/windows-x64/Microsoft.WindowsAppRuntime.Bootstrap.dll',
@@ -173,7 +173,7 @@ jobs:
         env:
           OPEN_SHAZAM_SIGNING_CERTIFICATE_BASE64: ${{ secrets.OPEN_SHAZAM_RELEASE_SIGNING_CERTIFICATE_BASE64 }}
           OPEN_SHAZAM_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.OPEN_SHAZAM_RELEASE_SIGNING_CERTIFICATE_PASSWORD }}
-        run: .\tools\sign-windows-artifacts.ps1 -Path @('dist/windows-x64/openshazam.exe', 'dist/windows-x64/OpenShazam.SettingsHost.dll') -RequireSignature
+        run: .\tools\sign-windows-artifacts.ps1 -Path @('dist/windows-x64/OpenShazam.exe', 'dist/windows-x64/OpenShazam.SettingsHost.dll') -RequireSignature
       - name: Compile installer
         shell: pwsh
         env:
@@ -184,7 +184,7 @@ jobs:
         env:
           OPEN_SHAZAM_SIGNING_CERTIFICATE_BASE64: ${{ secrets.OPEN_SHAZAM_RELEASE_SIGNING_CERTIFICATE_BASE64 }}
           OPEN_SHAZAM_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.OPEN_SHAZAM_RELEASE_SIGNING_CERTIFICATE_PASSWORD }}
-        run: .\tools\sign-windows-artifacts.ps1 -Path "dist/windows-x64/Shazam-Setup-${{ needs.verify-release-source.outputs.version }}-x64.exe" -RequireSignature
+        run: .\tools\sign-windows-artifacts.ps1 -Path "dist/windows-x64/OpenShazam-Setup-${{ needs.verify-release-source.outputs.version }}-x64.exe" -RequireSignature
       - name: Sign and verify the update manifest and installer hash
         shell: pwsh
         env:
@@ -196,7 +196,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_NAME: Shazam ${{ needs.verify-release-source.outputs.version }}
+          RELEASE_NAME: OpenShazam ${{ needs.verify-release-source.outputs.version }}
         run: |
           $draftJson = gh api --method POST "repos/$env:GITHUB_REPOSITORY/releases" `
             --field "tag_name=$env:GITHUB_REF_NAME" `
@@ -222,15 +222,15 @@ jobs:
       - name: Publish GitHub Release assets
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
         with:
-          name: Shazam ${{ needs.verify-release-source.outputs.version }}
+          name: OpenShazam ${{ needs.verify-release-source.outputs.version }}
           tag_name: ${{ github.ref_name }}
           draft: true
           prerelease: false
           make_latest: true
           fail_on_unmatched_files: true
           files: |
-            dist/windows-x64/Shazam-Setup-${{ needs.verify-release-source.outputs.version }}-x64.exe
-            dist/windows-x64/Shazam-Setup-${{ needs.verify-release-source.outputs.version }}-x64.exe.sha256
+            dist/windows-x64/OpenShazam-Setup-${{ needs.verify-release-source.outputs.version }}-x64.exe
+            dist/windows-x64/OpenShazam-Setup-${{ needs.verify-release-source.outputs.version }}-x64.exe.sha256
             dist/windows-x64/OpenShazam-update.json
             dist/windows-x64/OpenShazam-update.json.sig
       - name: Download and verify the uploaded draft release
@@ -252,7 +252,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ steps.create_draft.outputs.release_id }}
           RELEASE_TAG: ${{ github.ref_name }}
-          RELEASE_NAME: Shazam ${{ needs.verify-release-source.outputs.version }}
+          RELEASE_NAME: OpenShazam ${{ needs.verify-release-source.outputs.version }}
         run: |
           if ($env:RELEASE_ID -notmatch '^\d+$') {
             throw 'Refusing draft cleanup because the captured release ID is invalid.'

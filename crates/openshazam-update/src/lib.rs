@@ -74,8 +74,10 @@ impl UpdateManifest {
                 "release URL does not match repository and tag",
             ));
         }
-        let expected_installer = format!("Shazam-Setup-{}-x64.exe", self.version);
-        if self.installer_name != expected_installer {
+        let expected_installer = format!("OpenShazam-Setup-{}-x64.exe", self.version);
+        let legacy_v011_installer =
+            self.version == "0.1.1" && self.installer_name == "Shazam-Setup-0.1.1-x64.exe";
+        if self.installer_name != expected_installer && !legacy_v011_installer {
             return Err(UpdateError::Invalid(
                 "installer name does not match version and architecture",
             ));
@@ -187,7 +189,7 @@ pub fn create_manifest(
         architecture: "x64".to_owned(),
         release_tag: release_tag.clone(),
         release_url: format!("https://github.com/{repository}/releases/tag/{release_tag}"),
-        installer_name: format!("Shazam-Setup-{version}-x64.exe"),
+        installer_name: format!("OpenShazam-Setup-{version}-x64.exe"),
         installer_size_bytes: installer.len() as u64,
         installer_sha256: sha256_hex(installer),
     };
@@ -422,9 +424,25 @@ mod tests {
         assert!(manifest.is_newer_than("0.1.0").unwrap());
         assert_eq!(
             manifest.installer_url().unwrap(),
-            "https://github.com/NcaMoq/OpenShazam/releases/download/v0.1.1/Shazam-Setup-0.1.1-x64.exe"
+            "https://github.com/NcaMoq/OpenShazam/releases/download/v0.1.1/OpenShazam-Setup-0.1.1-x64.exe"
         );
         verify_installer_bytes(&manifest, &installer).unwrap();
+    }
+
+    #[test]
+    fn only_the_published_v011_legacy_installer_name_is_accepted() {
+        let installer = b"legacy published installer";
+        let mut v011 = create_manifest(installer, "0.1.1", "0.1.0", "NcaMoq/OpenShazam").unwrap();
+        v011.installer_name = "Shazam-Setup-0.1.1-x64.exe".to_owned();
+        assert!(v011.validate().is_ok());
+        assert_eq!(
+            v011.installer_url().unwrap(),
+            "https://github.com/NcaMoq/OpenShazam/releases/download/v0.1.1/Shazam-Setup-0.1.1-x64.exe"
+        );
+
+        let mut v012 = create_manifest(installer, "0.1.2", "0.1.1", "NcaMoq/OpenShazam").unwrap();
+        v012.installer_name = "Shazam-Setup-0.1.2-x64.exe".to_owned();
+        assert!(v012.validate().is_err());
     }
 
     #[test]

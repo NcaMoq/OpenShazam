@@ -165,6 +165,125 @@ pub(super) fn localized_ui_text(key: UiTextKey, language: UiLanguage) -> &'stati
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RecognitionErrorText {
+    Capture,
+    Network,
+    Generic,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UiErrorText {
+    Startup,
+    Internal,
+    Settings,
+    Shortcut,
+    TrackPage,
+    UpdateCheck,
+    UpdateDownload,
+    UpdateInstall,
+    UpdateStopCapture,
+    UpdatePreference,
+}
+
+pub(super) fn localized_recognition_error(
+    error: RecognitionErrorText,
+    language: UiLanguage,
+) -> &'static str {
+    match (error, language) {
+        (RecognitionErrorText::Capture, UiLanguage::Japanese) => {
+            "音声を取得できません。再生デバイスを確認してください。"
+        }
+        (RecognitionErrorText::Capture, UiLanguage::English) => {
+            "Audio capture failed. Check your playback device and try again."
+        }
+        (RecognitionErrorText::Network, UiLanguage::Japanese) => {
+            "認識サービスに接続できません。インターネット接続を確認して、もう一度お試しください。"
+        }
+        (RecognitionErrorText::Network, UiLanguage::English) => {
+            "Could not reach the recognition service. Check your connection and try again."
+        }
+        (RecognitionErrorText::Generic, UiLanguage::Japanese) => {
+            "認識を完了できませんでした。もう一度お試しください。"
+        }
+        (RecognitionErrorText::Generic, UiLanguage::English) => {
+            "Recognition could not be completed. Please try again."
+        }
+        (RecognitionErrorText::Cancel, UiLanguage::Japanese) => {
+            "停止できませんでした。もう一度お試しください。"
+        }
+        (RecognitionErrorText::Cancel, UiLanguage::English) => {
+            "Could not stop recognition. Please try again."
+        }
+    }
+}
+
+pub(super) fn localized_ui_error(error: UiErrorText, language: UiLanguage) -> &'static str {
+    match (error, language) {
+        (UiErrorText::Startup, UiLanguage::Japanese) => {
+            "OpenShazamを起動できませんでした。インストールを修復するか、再インストールしてください。"
+        }
+        (UiErrorText::Startup, UiLanguage::English) => {
+            "OpenShazam could not start. Repair or reinstall the app."
+        }
+        (UiErrorText::Internal, UiLanguage::Japanese) => {
+            "問題が発生しました。OpenShazamを再起動して、もう一度お試しください。"
+        }
+        (UiErrorText::Internal, UiLanguage::English) => {
+            "Something went wrong. Restart OpenShazam and try again."
+        }
+        (UiErrorText::Settings, UiLanguage::Japanese) => {
+            "設定を開けませんでした。OpenShazamを再起動して、もう一度お試しください。"
+        }
+        (UiErrorText::Settings, UiLanguage::English) => {
+            "Settings could not be opened. Restart OpenShazam and try again."
+        }
+        (UiErrorText::Shortcut, UiLanguage::Japanese) => {
+            "ショートカットを登録できませんでした。設定で別のキーを選んでください。"
+        }
+        (UiErrorText::Shortcut, UiLanguage::English) => {
+            "The shortcut could not be registered. Choose a different key in Settings."
+        }
+        (UiErrorText::TrackPage, UiLanguage::Japanese) => {
+            "Shazamページを開けませんでした。もう一度お試しください。"
+        }
+        (UiErrorText::TrackPage, UiLanguage::English) => {
+            "The Shazam page could not be opened. Please try again."
+        }
+        (UiErrorText::UpdateCheck, UiLanguage::Japanese) => {
+            "更新を確認できませんでした。インターネット接続を確認して、もう一度お試しください。"
+        }
+        (UiErrorText::UpdateCheck, UiLanguage::English) => {
+            "Updates could not be checked. Check your connection and try again."
+        }
+        (UiErrorText::UpdateDownload, UiLanguage::Japanese) => {
+            "更新をダウンロードできませんでした。しばらくしてからもう一度お試しください。"
+        }
+        (UiErrorText::UpdateDownload, UiLanguage::English) => {
+            "The update could not be downloaded. Please try again later."
+        }
+        (UiErrorText::UpdateInstall, UiLanguage::Japanese) => {
+            "更新をインストールできませんでした。設定からもう一度お試しください。"
+        }
+        (UiErrorText::UpdateInstall, UiLanguage::English) => {
+            "The update could not be installed. Try again from Settings."
+        }
+        (UiErrorText::UpdateStopCapture, UiLanguage::Japanese) => {
+            "認識を停止できないため、更新を開始できませんでした。認識を手動で停止してから再試行してください。"
+        }
+        (UiErrorText::UpdateStopCapture, UiLanguage::English) => {
+            "Could not stop recognition before installing the update. Stop it manually and try again."
+        }
+        (UiErrorText::UpdatePreference, UiLanguage::Japanese) => {
+            "自動更新の設定を保存できませんでした。OpenShazamを再起動して、もう一度お試しください。"
+        }
+        (UiErrorText::UpdatePreference, UiLanguage::English) => {
+            "The automatic update setting could not be saved. Restart OpenShazam and try again."
+        }
+    }
+}
+
 pub(super) fn no_match_copy(offline: bool, language: UiLanguage) -> (&'static str, &'static str) {
     let title = localized_ui_text(UiTextKey::NoMatchTitle, language);
     let body = localized_ui_text(
@@ -189,8 +308,9 @@ pub(super) fn timeout_copy(language: UiLanguage) -> (&'static str, &'static str,
 #[cfg(test)]
 mod tests {
     use super::{
-        directwrite_locale, localized_ui_text, no_match_copy, select_ui_language_from_multisz,
-        timeout_copy, UiLanguage, UiTextKey,
+        directwrite_locale, localized_recognition_error, localized_ui_error, localized_ui_text,
+        no_match_copy, select_ui_language_from_multisz, timeout_copy, RecognitionErrorText,
+        UiErrorText, UiLanguage, UiTextKey,
     };
 
     #[test]
@@ -240,5 +360,41 @@ mod tests {
         );
         assert_eq!(timeout_copy(UiLanguage::English).1, "Dismiss");
         assert_eq!(timeout_copy(UiLanguage::English).2, "Restart");
+    }
+
+    #[test]
+    fn recognition_error_copy_is_available_in_both_supported_languages() {
+        for error in [
+            RecognitionErrorText::Capture,
+            RecognitionErrorText::Network,
+            RecognitionErrorText::Generic,
+            RecognitionErrorText::Cancel,
+        ] {
+            assert!(!localized_recognition_error(error, UiLanguage::Japanese).is_empty());
+            assert!(!localized_recognition_error(error, UiLanguage::English).is_empty());
+        }
+        for error in [
+            UiErrorText::Startup,
+            UiErrorText::Internal,
+            UiErrorText::Settings,
+            UiErrorText::Shortcut,
+            UiErrorText::TrackPage,
+            UiErrorText::UpdateCheck,
+            UiErrorText::UpdateDownload,
+            UiErrorText::UpdateInstall,
+            UiErrorText::UpdateStopCapture,
+            UiErrorText::UpdatePreference,
+        ] {
+            assert!(!localized_ui_error(error, UiLanguage::Japanese).is_empty());
+            assert!(!localized_ui_error(error, UiLanguage::English).is_empty());
+        }
+        assert_eq!(
+            localized_recognition_error(RecognitionErrorText::Network, UiLanguage::English),
+            "Could not reach the recognition service. Check your connection and try again."
+        );
+        assert_eq!(
+            localized_ui_error(UiErrorText::Shortcut, UiLanguage::English),
+            "The shortcut could not be registered. Choose a different key in Settings."
+        );
     }
 }

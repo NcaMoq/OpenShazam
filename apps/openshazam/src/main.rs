@@ -20,8 +20,9 @@ fn run_ui(start_hidden: bool) -> ExitCode {
     match windows_ui::run(start_hidden) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            let message =
-                windows_core::HSTRING::from(format!("Shazam を起動できませんでした。\n\n{error}"));
+            let message = windows_core::HSTRING::from(windows_ui::startup_error_dialog_message(
+                error.as_ref(),
+            ));
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
                     None,

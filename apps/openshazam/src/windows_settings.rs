@@ -15,7 +15,6 @@ pub(crate) type Show =
 type UpdateHistory = unsafe extern "system" fn(*const SettingsHistoryItem, usize);
 type UpdateStatus = unsafe extern "system" fn(i32, u32, *const u16, *const u16, u64);
 type Translate = unsafe extern "system" fn(*mut c_void) -> i32;
-type IsVisible = unsafe extern "system" fn() -> i32;
 type Shutdown = unsafe extern "system" fn();
 type BootstrapInitialize = unsafe extern "system" fn(u32, *const u16, u64) -> i32;
 type BootstrapShutdown = unsafe extern "system" fn();
@@ -51,7 +50,6 @@ pub struct SettingsHost {
     update_history: UpdateHistory,
     update_status: UpdateStatus,
     pre_translate: Translate,
-    is_visible: IsVisible,
     shutdown: Shutdown,
     bootstrap_library: *mut c_void,
     bootstrap_shutdown: Option<BootstrapShutdown>,
@@ -71,13 +69,13 @@ impl SettingsHost {
             .join("Microsoft.WindowsAppRuntime.Bootstrap.dll");
         if !path.is_file() {
             return Err("WinUI 3 Settings component is missing. \
-                 Build and bundle SettingsHost.vcxproj alongside openshazam.exe."
+                 Build and bundle SettingsHost.vcxproj alongside OpenShazam.exe."
                 .to_owned());
         }
         if !bootstrap_path.is_file() {
             return Err(
                 "Windows App SDK bootstrapper is missing. \
-                 Build and bundle Microsoft.WindowsAppRuntime.Bootstrap.dll alongside openshazam.exe."
+                 Build and bundle Microsoft.WindowsAppRuntime.Bootstrap.dll alongside OpenShazam.exe."
                     .to_owned(),
             );
         }
@@ -197,9 +195,6 @@ impl SettingsHost {
                 pre_translate: std::mem::transmute::<*mut c_void, Translate>(get(
                     b"OpenShazamSettingsPreTranslate\0",
                 )?),
-                is_visible: std::mem::transmute::<*mut c_void, IsVisible>(get(
-                    b"OpenShazamSettingsIsVisible\0",
-                )?),
                 shutdown: std::mem::transmute::<*mut c_void, Shutdown>(get(
                     b"OpenShazamSettingsShutdown\0",
                 )?),
@@ -265,12 +260,6 @@ impl SettingsHost {
                 last_checked.unwrap_or(0),
             );
         }
-    }
-
-    pub fn visible(&self) -> bool {
-        // SAFETY: the function pointer belongs to the loaded SettingsHost DLL,
-        // which remains owned by `self` for this synchronous call.
-        unsafe { (self.is_visible)() != 0 }
     }
 
     pub fn pre_translate(

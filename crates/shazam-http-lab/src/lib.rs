@@ -11,13 +11,19 @@
 
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
 };
+
+#[cfg(windows)]
+mod winhttp_transport;
+
+#[cfg(windows)]
+pub use winhttp_transport::DownloadResponse as HttpsDownloadResponse;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
@@ -31,6 +37,9 @@ use shazam_progressive::{
 const SIGNATURE_DATA_URI: &str = "data:audio/vnd.shazam.sig;base64,";
 const SHAZAM_MAC_PLATFORM: &str = "MAC";
 const SHAZAM_MAC_APP_VERSION: &str = "2.11.0";
+const CONFIG_COMPAT_MODEL: &str = "MacBookPro18,2";
+const CONFIG_COMPAT_OS_VERSION: &str = "15.7.4";
+const CONFIG_COMPAT_OS_BUILD: &str = "24G517";
 const MAX_RESPONSE_BYTES: usize = 1_048_576;
 const MAX_HEADER_BYTES: usize = 16_384;
 /// Maximum retained UI web-track template size (4 KiB).
@@ -144,6 +153,9 @@ pub struct NativeManualResultEvent {
 /// TagResult conversion can conditionally perform asynchronous Smoid
 /// enrichment before invoking its delegate.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// Keep callback payloads inline: these events are short-lived projections and
+// boxing the result would add a heap allocation to every completed recognition.
+#[allow(clippy::large_enum_variant)]
 pub enum NativeManualUiEvent {
     Result(NativeManualResultEvent),
     NoMatch,
@@ -523,9 +535,8 @@ pub trait RecognitionHttpTransport: Send + Sync {
     ) -> Result<HttpResponse, Error>;
 }
 
-/// Existing verified HTTPS transport. It uses the host's curl executable and
-/// remains the default until a native Windows transport is independently
-/// verified against the same request and cancellation tests.
+/// Verified HTTPS fallback used on non-Windows targets and by explicit
+/// transport tests. Windows production requests use WinHTTP.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CurlRecognitionTransport;
 
@@ -561,17 +572,14 @@ pub struct ProgressiveRecognitionResult {
     pub response: ProgressiveHttpResponse,
 }
 
-/// Non-secret host profile sent to the Config endpoint. The installation ID
-/// is deliberately not part of this type; it is parsed from the HTTPS response
-/// and is never persisted by this crate.
+/// Non-secret locale and compatibility profile sent to the Config endpoint.
+/// The installation ID is deliberately not part of this type; it is parsed
+/// from the HTTPS response and is never persisted by this crate.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConfigRequestProfile {
     pub country: String,
     pub language: String,
     pub locale: String,
-    pub model: String,
-    pub os_version: String,
-    pub os_build: String,
     pub app_version: String,
 }
 
@@ -1163,6 +1171,14 @@ pub enum Error {
     /// these through a matcher result with no tag dictionary, which can carry
     /// its implicit Retry-to-maximum directive.
     NetworkFailure(String),
+    /// The system HTTP client could not resolve the host or establish a
+    /// connection (WinHTTP DNS/connect failures on Windows; curl exit codes 6
+    /// and 7 on the non-Windows fallback).
+    Offline(String),
+    /// The current Windows version does not support pinning a DNS resolution
+    /// on a WinHTTP request. Requests requiring destination pinning must fail
+    /// closed instead of falling back to an unpinned connection.
+    PinnedResolutionUnavailable,
     BadResponse(String),
     NoMatches,
 }
@@ -1193,7 +1209,11 @@ impl std::fmt::Display for Error {
             | Self::InvalidRequest(message)
             | Self::Transport(message)
             | Self::NetworkFailure(message)
+            | Self::Offline(message)
             | Self::BadResponse(message) => f.write_str(message),
+            Self::PinnedResolutionUnavailable => {
+                f.write_str("pinned HTTPS resolution is unavailable on this Windows version")
+            }
             Self::NoMatches => f.write_str("response contained no usable track candidates"),
         }
     }
@@ -1205,6 +1225,17 @@ impl std::error::Error for Error {}
 /// `apis.tag.href` template and its INID; this function does not embed the
 /// recognition endpoint.
 pub fn build_config_url(profile: &ConfigRequestProfile) -> Result<String, Error> {
+    build_config_url_with_compatibility_fields(profile, false)
+}
+
+fn config_requires_compatibility_fields(status: u16) -> bool {
+    status == 400
+}
+
+fn build_config_url_with_compatibility_fields(
+    profile: &ConfigRequestProfile,
+    include_compatibility_fields: bool,
+) -> Result<String, Error> {
     if profile.country.is_empty()
         || !profile
             .country
@@ -1218,9 +1249,6 @@ pub fn build_config_url(profile: &ConfigRequestProfile) -> Result<String, Error>
     for (name, value) in [
         ("language", profile.language.as_str()),
         ("locale", profile.locale.as_str()),
-        ("model", profile.model.as_str()),
-        ("OS version", profile.os_version.as_str()),
-        ("OS build", profile.os_build.as_str()),
         ("app version", profile.app_version.as_str()),
     ] {
         if value.is_empty()
@@ -1233,19 +1261,25 @@ pub fn build_config_url(profile: &ConfigRequestProfile) -> Result<String, Error>
         }
     }
 
-    let pairs = [
+    let mut pairs = vec![
         ("app", "SHAZAM"),
         ("l", profile.language.as_str()),
         ("locale", profile.locale.as_str()),
-        ("model", profile.model.as_str()),
-        ("platform", SHAZAM_MAC_PLATFORM),
-        ("os", "MACOS"),
-        ("osVersion", profile.os_version.as_str()),
-        ("appVersion", profile.app_version.as_str()),
-        ("osBuild", profile.os_build.as_str()),
     ];
+    if include_compatibility_fields {
+        pairs.push(("model", CONFIG_COMPAT_MODEL));
+    }
+    pairs.push(("platform", SHAZAM_MAC_PLATFORM));
+    pairs.push(("os", "MACOS"));
+    if include_compatibility_fields {
+        pairs.push(("osVersion", CONFIG_COMPAT_OS_VERSION));
+    }
+    pairs.push(("appVersion", profile.app_version.as_str()));
+    if include_compatibility_fields {
+        pairs.push(("osBuild", CONFIG_COMPAT_OS_BUILD));
+    }
     let query = pairs
-        .iter()
+        .into_iter()
         .map(|(key, value)| format!("{key}={}", percent_encode_query_component(value)))
         .collect::<Vec<_>>()
         .join("&");
@@ -1505,7 +1539,7 @@ pub fn native_retry_for_network_failure(
     maximum_signature_length_ms: u64,
     cancelled: bool,
 ) -> Option<RetryDirective> {
-    if cancelled || !matches!(error, Error::NetworkFailure(_)) {
+    if cancelled || !matches!(error, Error::NetworkFailure(_) | Error::Offline(_)) {
         return None;
     }
     native_retry_to_maximum_if_signature_is_shorter(
@@ -1848,7 +1882,8 @@ pub fn post_loopback_json(endpoint: &str, body: &[u8]) -> Result<HttpResponse, E
 /// This allows only the Shazam `amp.shazam.com` host. Manual routes use the
 /// observed path/query allowlist; Auto routes use a separate URL-safety check.
 /// It sends no cookies or AMP token, does not use a proxy or follow redirects,
-/// and requires a locally installed curl.
+/// On Windows the request uses the platform WinHTTP client; other targets use
+/// the system curl executable.
 /// Call only when you are authorized to use this first-party endpoint.
 pub fn post_shazam_json(endpoint: &str, body: &[u8]) -> Result<HttpResponse, Error> {
     post_shazam_json_with_timeout(endpoint, body, Duration::from_secs(20))
@@ -1865,10 +1900,10 @@ pub fn post_shazam_json_with_timeout(
     post_shazam_json_with_timeout_cancellable(endpoint, body, timeout, &AtomicBool::new(false))
 }
 
-/// Cancellable variant used by streaming capture adapters. The curl process
-/// is terminated when `cancelled` becomes true; stdout is drained separately
-/// and capped so the child cannot block on a full pipe or grow memory without
-/// bound.
+/// Cancellable variant used by streaming capture adapters. Windows uses
+/// asynchronous WinHTTP requests and closes the live request handle when
+/// cancellation is requested. Other targets terminate curl promptly and drain
+/// the bounded response pipe separately.
 pub fn post_shazam_json_with_timeout_cancellable(
     endpoint: &str,
     body: &[u8],
@@ -1884,8 +1919,8 @@ pub fn post_shazam_json_with_timeout_cancellable(
     )
 }
 
-/// Cancellable HTTPS POST with a callback after the local HTTPS client
-/// process is spawned. This marks transport handoff, not remote receipt.
+/// Cancellable HTTPS POST with a callback immediately before transport
+/// submission. This marks local handoff, not remote receipt.
 pub fn post_shazam_json_with_timeout_cancellable_and_dispatch<F>(
     endpoint: &str,
     body: &[u8],
@@ -1896,19 +1931,34 @@ pub fn post_shazam_json_with_timeout_cancellable_and_dispatch<F>(
 where
     F: FnOnce(),
 {
-    post_shazam_json_with_transport(
-        &CurlRecognitionTransport,
-        endpoint,
-        body,
-        timeout,
-        cancelled,
-        on_transport_started,
-    )
+    #[cfg(windows)]
+    {
+        post_shazam_json_with_transport(
+            &winhttp_transport::WinHttpRecognitionTransport,
+            endpoint,
+            body,
+            timeout,
+            cancelled,
+            on_transport_started,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        post_shazam_json_with_transport(
+            &CurlRecognitionTransport,
+            endpoint,
+            body,
+            timeout,
+            cancelled,
+            on_transport_started,
+        )
+    }
 }
 
 /// Send a validated recognition POST through an explicitly selected
 /// transport. The callback indicates local transport startup, not remote
-/// receipt. Current production paths use [`CurlRecognitionTransport`].
+/// receipt. Windows production uses WinHTTP; other targets use
+/// [`CurlRecognitionTransport`].
 pub fn post_shazam_json_with_transport<T, F>(
     transport: &T,
     endpoint: &str,
@@ -2050,10 +2100,10 @@ where
         ));
     }
     if !status.success() {
-        return Err(Error::NetworkFailure(format!(
-            "HTTPS request failed (curl exit {})",
-            status.code().unwrap_or(-1)
-        )));
+        return Err(curl_exit_error(
+            "HTTPS request failed",
+            status.code().unwrap_or(-1),
+        ));
     }
 
     let marker_index = combined
@@ -2076,6 +2126,15 @@ where
         status,
         body: response_body,
     })
+}
+
+fn curl_exit_error(operation: &str, code: i32) -> Error {
+    let message = format!("{operation} (curl exit {code})");
+    if matches!(code, 6 | 7) {
+        Error::Offline(message)
+    } else {
+        Error::NetworkFailure(message)
+    }
 }
 
 fn spawn_http_client_with_dispatch<F>(
@@ -2159,16 +2218,6 @@ pub fn system_curl_program() -> Result<PathBuf, Error> {
     }
 }
 
-/// Resolve Windows PowerShell from the protected system directory instead of
-/// searching the current directory or `PATH`.
-#[cfg(windows)]
-pub fn system_powershell_program() -> Result<PathBuf, Error> {
-    system_windows_program(
-        &["WindowsPowerShell", "v1.0", "powershell.exe"],
-        "Windows PowerShell",
-    )
-}
-
 #[cfg(windows)]
 fn system_windows_program(
     relative_components: &[&str],
@@ -2235,12 +2284,49 @@ pub fn fetch_shazam_config_cancellable(
             "Config HTTPS request was cancelled".into(),
         ));
     }
-    let url = build_config_url(profile)?;
+    let response = fetch_config_response(&build_config_url(profile)?, profile, cancelled)?;
+    let response = if config_requires_compatibility_fields(response.status) {
+        // The live Config service currently rejects the privacy-preserving
+        // request without these three fields. Only after that explicit HTTP
+        // rejection, retry with fixed compatibility values that do not come
+        // from the host.
+        let fallback_url = build_config_url_with_compatibility_fields(profile, true)?;
+        fetch_config_response(&fallback_url, profile, cancelled)?
+    } else {
+        response
+    };
+    if !(200..300).contains(&response.status) {
+        return Err(Error::BadResponse(format!(
+            "Config endpoint returned HTTP {}",
+            response.status
+        )));
+    }
+    parse_shazam_config(&response.body)
+}
+
+#[cfg(windows)]
+fn fetch_config_response(
+    url: &str,
+    profile: &ConfigRequestProfile,
+    cancelled: &AtomicBool,
+) -> Result<HttpResponse, Error> {
+    winhttp_transport::get_config(
+        url,
+        &profile.app_version,
+        Duration::from_secs(20),
+        MAX_RESPONSE_BYTES,
+        cancelled,
+    )
+}
+
+#[cfg(not(windows))]
+fn fetch_config_response(
+    url: &str,
+    profile: &ConfigRequestProfile,
+    cancelled: &AtomicBool,
+) -> Result<HttpResponse, Error> {
     let app_version_header = format!("X-Shazam-AppVersion: {}", profile.app_version);
-    let mut command = Command::new(system_curl_program()?);
-    #[cfg(windows)]
-    suppress_child_console(&mut command);
-    let mut child = command
+    let mut child = Command::new(system_curl_program()?)
         .args([
             "--disable",
             "--noproxy",
@@ -2284,7 +2370,7 @@ pub fn fetch_shazam_config_cancellable(
             let _ = child.wait();
             Error::Transport("could not start the Config response reader".into())
         })?;
-    let status = match wait_for_child_cancellable(
+    let process_status = match wait_for_child_cancellable(
         &mut child,
         cancelled,
         "Config HTTPS request was cancelled",
@@ -2304,11 +2390,11 @@ pub fn fetch_shazam_config_cancellable(
             "Config response exceeded the local size limit".into(),
         ));
     }
-    if !status.success() {
-        return Err(Error::Transport(format!(
-            "Config HTTPS request failed (curl exit {})",
-            status.code().unwrap_or(-1)
-        )));
+    if !process_status.success() {
+        return Err(curl_exit_error(
+            "Config HTTPS request failed",
+            process_status.code().unwrap_or(-1),
+        ));
     }
 
     const MARKER: &[u8] = b"\n__OPENSHZAM_CONFIG_STATUS__";
@@ -2323,12 +2409,57 @@ pub fn fetch_shazam_config_cancellable(
         .ok_or_else(|| {
             Error::BadResponse("HTTPS client returned an invalid Config status".into())
         })?;
-    if !(200..300).contains(&status) {
-        return Err(Error::BadResponse(format!(
-            "Config endpoint returned HTTP {status}"
-        )));
+    Ok(HttpResponse {
+        status,
+        body: combined[..marker_index].to_vec(),
+    })
+}
+
+/// Download one HTTPS response using cancellable asynchronous WinHTTP.
+/// Redirects are disabled; callers must validate `location` before starting a
+/// separate request. The response body is streamed to the supplied writer and
+/// rejected as soon as it exceeds `max_response_bytes`.
+#[cfg(windows)]
+pub fn download_https_to_writer(
+    endpoint: &str,
+    writer: &mut impl std::io::Write,
+    max_response_bytes: u64,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<HttpsDownloadResponse, Error> {
+    if timeout.is_zero() || timeout > Duration::from_secs(600) {
+        return Err(Error::BadResponse(
+            "HTTPS timeout must be greater than zero and at most 600 seconds".into(),
+        ));
     }
-    parse_shazam_config(&combined[..marker_index])
+    winhttp_transport::download_to_writer(endpoint, writer, max_response_bytes, timeout, cancelled)
+}
+
+/// Download one HTTPS response while resolving the URL's hostname to a
+/// caller-validated public IP. The URL hostname remains the TLS/SNI identity,
+/// and WinHTTP reports the connected peer address for an exact post-check.
+#[cfg(windows)]
+pub fn download_https_to_writer_pinned(
+    endpoint: &str,
+    pinned_ip: IpAddr,
+    writer: &mut impl std::io::Write,
+    max_response_bytes: u64,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<HttpsDownloadResponse, Error> {
+    if timeout.is_zero() || timeout > Duration::from_secs(600) {
+        return Err(Error::BadResponse(
+            "HTTPS timeout must be greater than zero and at most 600 seconds".into(),
+        ));
+    }
+    winhttp_transport::download_to_writer_pinned(
+        endpoint,
+        pinned_ip,
+        writer,
+        max_response_bytes,
+        timeout,
+        cancelled,
+    )
 }
 
 /// Resolve the host's Shazam Config route and submit an in-memory Pure Rust
@@ -2742,85 +2873,32 @@ where
     )
 }
 
-/// Read locale, OS, and device fields used by the existing Windows Config
-/// route. The API currently returns the supported MAC/MACOS route, so these
-/// fields describe the host while the established route identifier is kept.
+/// Read the Windows display locale while retaining the established Shazam
+/// compatible Config route identifiers.
 #[cfg(windows)]
 pub fn windows_config_request_profile() -> Result<ConfigRequestProfile, Error> {
     let cancelled = AtomicBool::new(false);
     windows_config_request_profile_cancellable(&cancelled)
 }
 
-/// Read the Windows Config profile while allowing the caller to cancel the
-/// PowerShell child before the HTTPS request begins.
+/// Build the Windows Config profile without spawning an external process or
+/// collecting host identifiers. `build_config_url` first omits compatibility
+/// model and OS fields; fixed values are sent only after an HTTP 400 response.
 #[cfg(windows)]
 pub fn windows_config_request_profile_cancellable(
     cancelled: &AtomicBool,
 ) -> Result<ConfigRequestProfile, Error> {
-    const SCRIPT: &str = r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $culture=Get-Culture; $os=Get-CimInstance Win32_OperatingSystem; $computer=Get-CimInstance Win32_ComputerSystem; [ordered]@{language=$culture.TwoLetterISOLanguageName; locale=$culture.Name; model=$computer.Model; os_version=$os.Version; os_build=$os.BuildNumber} | ConvertTo-Json -Compress"#;
-    const OUTPUT_LIMIT: usize = 16 * 1024;
     if cancelled.load(Ordering::Acquire) {
         return Err(Error::Transport(
             "Windows Config profile request was cancelled".into(),
         ));
     }
-    let mut command = Command::new(system_powershell_program()?);
-    suppress_child_console(&mut command);
-    let mut child = command
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            SCRIPT,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| {
-            Error::Transport(format!(
-                "could not start PowerShell for Windows Config profile: {error}"
-            ))
-        })?;
-    let stdout = child.stdout.take().ok_or_else(|| {
-        let _ = child.kill();
-        let _ = child.wait();
-        Error::Transport("PowerShell profile stdout was unavailable".into())
-    })?;
-    let reader = thread::Builder::new()
-        .name("openshazam-profile-response-reader".into())
-        .spawn(move || read_bounded_response(stdout, OUTPUT_LIMIT))
-        .map_err(|_| {
-            let _ = child.kill();
-            let _ = child.wait();
-            Error::Transport("could not start the Windows profile response reader".into())
-        })?;
-    let status = match wait_for_child_cancellable(
-        &mut child,
-        cancelled,
-        "Windows Config profile request was cancelled",
-    ) {
-        Ok(status) => status,
-        Err(error) => {
-            let _ = reader.join();
-            return Err(error);
-        }
-    };
-    let (output, exceeded_limit) = reader
-        .join()
-        .map_err(|_| Error::Transport("Windows profile reader stopped unexpectedly".into()))?
-        .map_err(|_| Error::Transport("could not read the Windows Config profile".into()))?;
-    if exceeded_limit {
-        return Err(Error::BadResponse(
-            "Windows Config profile exceeded the local size limit".into(),
-        ));
-    }
-    if !status.success() {
+    let (language, locale) = windows_user_locale_fields()?;
+    if cancelled.load(Ordering::Acquire) {
         return Err(Error::Transport(
-            "PowerShell could not read the Windows locale, OS, or device model".into(),
+            "Windows Config profile request was cancelled".into(),
         ));
     }
-    let host = parse_windows_host_profile(&output)?;
     let profile_value = |name: &str, detected: String| {
         std::env::var(name)
             .ok()
@@ -2829,46 +2907,40 @@ pub fn windows_config_request_profile_cancellable(
     };
     Ok(ConfigRequestProfile {
         country: profile_value("SHAZAM_CONFIG_COUNTRY", "-".into()),
-        language: profile_value("SHAZAM_CONFIG_LANGUAGE", host.language),
-        locale: profile_value("SHAZAM_CONFIG_LOCALE", host.locale),
-        model: profile_value("SHAZAM_CONFIG_MODEL", host.model),
-        os_version: profile_value("SHAZAM_CONFIG_OS_VERSION", host.os_version),
-        os_build: profile_value("SHAZAM_CONFIG_OS_BUILD", host.os_build),
+        language: profile_value("SHAZAM_CONFIG_LANGUAGE", language),
+        locale: profile_value("SHAZAM_CONFIG_LOCALE", locale),
         app_version: "2.11.0".into(),
     })
 }
 
 #[cfg(windows)]
-#[derive(Debug, PartialEq, Eq)]
-struct WindowsHostProfile {
-    language: String,
-    locale: String,
-    model: String,
-    os_version: String,
-    os_build: String,
+fn windows_user_locale_fields() -> Result<(String, String), Error> {
+    use windows::Win32::Globalization::GetUserDefaultLocaleName;
+
+    const LOCALE_NAME_MAX_LENGTH: usize = 85;
+    let mut locale_name = [0u16; LOCALE_NAME_MAX_LENGTH];
+    // SAFETY: the fixed-size UTF-16 buffer meets the Win32 API's documented
+    // LOCALE_NAME_MAX_LENGTH capacity and remains writable for the call.
+    let length = unsafe { GetUserDefaultLocaleName(&mut locale_name) };
+    if length <= 1 || length as usize > locale_name.len() {
+        return Err(Error::Transport(
+            "Windows could not read the current user locale".into(),
+        ));
+    }
+    let locale = String::from_utf16(&locale_name[..length as usize - 1])
+        .map_err(|_| Error::Transport("Windows returned an invalid user locale".into()))?;
+    windows_locale_fields_from_name(&locale)
 }
 
 #[cfg(windows)]
-fn parse_windows_host_profile(bytes: &[u8]) -> Result<WindowsHostProfile, Error> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| {
-        Error::BadResponse("PowerShell returned invalid Windows profile JSON".into())
-    })?;
-    let field = |name: &str| {
-        value
-            .get(name)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| Error::BadResponse(format!("Windows profile is missing {name}")))
-    };
-    Ok(WindowsHostProfile {
-        language: field("language")?,
-        locale: field("locale")?.replace('-', "_"),
-        model: field("model")?,
-        os_version: field("os_version")?,
-        os_build: field("os_build")?,
-    })
+fn windows_locale_fields_from_name(locale: &str) -> Result<(String, String), Error> {
+    let language = locale
+        .split(['-', '_'])
+        .next()
+        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        .ok_or_else(|| Error::Transport("Windows returned an invalid user locale".into()))?
+        .to_ascii_lowercase();
+    Ok((language, locale.replace('-', "_")))
 }
 
 fn random_uuid_v4() -> Result<String, Error> {
@@ -2952,13 +3024,17 @@ fn validate_shazam_endpoint(endpoint: &str) -> Result<(), Error> {
         ("webv3", "true"),
         ("sampling", "true"),
         ("sharehub", "false"),
-        ("hidelb", "true"),
     ] {
         if seen.get(key) != Some(&value) {
             return Err(Error::InvalidEndpoint(
                 "Shazam query does not match the observed manual-tag template".into(),
             ));
         }
+    }
+    if seen.get("hidelb").is_some_and(|value| *value != "true") {
+        return Err(Error::InvalidEndpoint(
+            "Shazam query contains an unsupported `hidelb` value".into(),
+        ));
     }
     if !seen.contains_key("connected") {
         return Err(Error::InvalidEndpoint(
@@ -3400,24 +3476,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn system_powershell_is_an_absolute_regular_file() {
-        use std::os::windows::fs::MetadataExt;
-
-        let program = system_powershell_program().unwrap();
-        let metadata = std::fs::symlink_metadata(&program).unwrap();
-        assert!(program.is_absolute());
-        assert!(metadata.is_file());
-        assert!(!metadata.file_type().is_symlink());
-        assert!(metadata.file_attributes() & 0x0400 == 0);
-        assert_eq!(
-            program.file_name().and_then(|name| name.to_str()),
-            Some("powershell.exe")
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn an_already_cancelled_windows_profile_does_not_start_powershell() {
+    fn an_already_cancelled_windows_profile_is_rejected_before_locale_read() {
         let cancelled = AtomicBool::new(true);
         let error = match windows_config_request_profile_cancellable(&cancelled) {
             Err(error) => error,
@@ -3453,46 +3512,6 @@ mod tests {
 
         assert!(dispatched);
         assert!(child.wait().unwrap().success());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn cancelling_a_config_request_terminates_the_https_child_promptly() {
-        let mut command = Command::new(system_powershell_program().unwrap());
-        command.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Start-Sleep -Seconds 30",
-        ]);
-        suppress_child_console(&mut command);
-        let mut child = command.spawn().expect("start the cancellable test child");
-        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
-        let cancellation_signal = std::sync::Arc::clone(&cancelled);
-        let signaler = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(100));
-            cancellation_signal.store(true, Ordering::Release);
-        });
-        let started = std::time::Instant::now();
-
-        let error = wait_for_child_cancellable(
-            &mut child,
-            &cancelled,
-            "Config HTTPS request was cancelled",
-        )
-        .expect_err("cancellation must terminate a still-running Config process");
-
-        signaler
-            .join()
-            .expect("join the cancellation signal worker");
-        assert!(error
-            .to_string()
-            .contains("Config HTTPS request was cancelled"));
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "cancellation must not wait for the HTTPS timeout"
-        );
-        assert!(child.try_wait().unwrap().is_some());
     }
 
     #[test]
@@ -4009,7 +4028,10 @@ mod tests {
             alternative_track: Some(Box::new(alternative.clone())),
             origin: TrackCandidateOrigin::RootTrack,
         };
-        assert_eq!(early_response.1, [candidate.clone()]);
+        assert_eq!(
+            early_response.1.as_slice(),
+            std::slice::from_ref(&candidate)
+        );
 
         let mut early_session = make_session();
         early_session.push_i16_at(&samples, 3_000).unwrap();
@@ -4023,7 +4045,10 @@ mod tests {
         )
         .unwrap();
         assert!(early.delivered_to_matcher);
-        assert_eq!(early.candidates, [candidate.clone()]);
+        assert_eq!(
+            early.candidates.as_slice(),
+            std::slice::from_ref(&candidate)
+        );
         assert_eq!(
             early.native_manual_ui_event(),
             Some(NativeManualUiEvent::Result(
@@ -4059,7 +4084,10 @@ mod tests {
         let final_response = parse_match(
             br#"{"track":{"key":"mock-track","title":"Mock Song","subtitle":"Test Artist","artist":"Unverified Alias","images":{"coverart":"https://example.test/cover.jpg","coverarthq":"https://example.test/cover-hq.jpg","background":"https://example.test/background.jpg"}},"alternativetrack":{"key":"alternative-track","title":"Alternative Song","subtitle":"Alternative Artist"}}"#,
         );
-        assert_eq!(final_response.1, [candidate.clone()]);
+        assert_eq!(
+            final_response.1.as_slice(),
+            std::slice::from_ref(&candidate)
+        );
         let final_result = apply_progressive_response(
             &mut final_session,
             first.attempt,
@@ -4595,19 +4623,25 @@ mod tests {
             country: "-".into(),
             language: "ja".into(),
             locale: "ja_JP".into(),
-            model: "MacBookPro18,2".into(),
-            os_version: "15.7.4".into(),
-            os_build: "24G517".into(),
             app_version: SHAZAM_MAC_APP_VERSION.into(),
         }
     }
 
     #[test]
-    fn config_url_encodes_host_profile_and_uses_country_fallback() {
+    fn config_url_omits_device_fields_until_the_service_rejects_the_request() {
         assert_eq!(
             build_config_url(&config_profile()).unwrap(),
+            "https://config.shazam.com/configuration/v1/-/bag?app=SHAZAM&l=ja&locale=ja_JP&platform=MAC&os=MACOS&appVersion=2.11.0"
+        );
+        let fallback = build_config_url_with_compatibility_fields(&config_profile(), true).unwrap();
+        assert_eq!(
+            fallback,
             "https://config.shazam.com/configuration/v1/-/bag?app=SHAZAM&l=ja&locale=ja_JP&model=MacBookPro18%2C2&platform=MAC&os=MACOS&osVersion=15.7.4&appVersion=2.11.0&osBuild=24G517"
         );
+        assert!(!config_requires_compatibility_fields(200));
+        assert!(config_requires_compatibility_fields(400));
+        assert!(!config_requires_compatibility_fields(403));
+
         let mut profile = config_profile();
         profile.country = "../amp.shazam.com".into();
         assert!(matches!(
@@ -5524,6 +5558,22 @@ mod tests {
     }
 
     #[test]
+    fn curl_dns_and_connection_failures_are_typed_as_offline() {
+        for code in [6, 7] {
+            assert!(matches!(
+                curl_exit_error("HTTPS request failed", code),
+                Error::Offline(message) if message.contains(&format!("curl exit {code}"))
+            ));
+        }
+        for code in [5, 28, 35] {
+            assert!(matches!(
+                curl_exit_error("HTTPS request failed", code),
+                Error::NetworkFailure(message) if message.contains(&format!("curl exit {code}"))
+            ));
+        }
+    }
+
+    #[test]
     fn native_network_failure_retry_extends_manual_session_to_maximum() {
         let maximum_sample_ms = 6_000;
         let timing = RecognitionTiming {
@@ -5789,6 +5839,19 @@ mod tests {
     }
 
     #[test]
+    fn manual_tag_route_accepts_config_without_optional_hidelb_parameter() {
+        let template = "https://amp.shazam.com/discovery/v5/ja/JP/mac/-/tag/{inid}/{tagid}?sync=true&webv3=true&sampling=true&connected=&sharehub=false";
+        assert_eq!(
+            resolve_shazam_tag_url(template, "fixture-inid", "fixture-tag", "").unwrap(),
+            "https://amp.shazam.com/discovery/v5/ja/JP/mac/-/tag/fixture-inid/fixture-tag?sync=true&webv3=true&sampling=true&connected=&sharehub=false"
+        );
+        assert!(validate_shazam_endpoint(
+            "https://amp.shazam.com/discovery/v5/ja/JP/mac/-/tag/inid/tag?sync=true&webv3=true&sampling=true&connected=&sharehub=false&hidelb=false"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn loopback_http_roundtrip_posts_json_and_parses_mock_response() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -5929,24 +5992,25 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_host_profile_keeps_supported_mac_config_route_and_windows_fields() {
-        let host = parse_windows_host_profile(
-            br#"{"language":"ja","locale":"ja-JP","model":"Windows Test Device","os_version":"10.0.26200","os_build":"26200"}"#,
-        )
-        .unwrap();
-        assert_eq!(host.locale, "ja_JP");
+    fn windows_locale_preserves_language_and_locale_without_host_identifiers() {
+        assert_eq!(
+            windows_locale_fields_from_name("ja-JP").unwrap(),
+            ("ja".into(), "ja_JP".into())
+        );
+        assert_eq!(
+            windows_locale_fields_from_name("en-US").unwrap(),
+            ("en".into(), "en_US".into())
+        );
         let url = build_config_url(&ConfigRequestProfile {
             country: "-".into(),
-            language: host.language,
-            locale: host.locale,
-            model: host.model,
-            os_version: host.os_version,
-            os_build: host.os_build,
+            language: "ja".into(),
+            locale: "ja_JP".into(),
             app_version: "2.11.0".into(),
         })
         .unwrap();
         assert!(url.contains("platform=MAC&os=MACOS"));
-        assert!(url.contains("model=Windows%20Test%20Device"));
-        assert!(url.contains("osVersion=10.0.26200"));
+        assert!(!url.contains("model="));
+        assert!(!url.contains("osVersion="));
+        assert!(!url.contains("osBuild="));
     }
 }

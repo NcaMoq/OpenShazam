@@ -1,5 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use super::internal_log::log_internal_failure;
+use super::renderer::is_device_lost_hresult;
 use super::{
     advance_history_scroll, advance_pending_update_install, animation_needs_d2d_redraw,
     animation_needs_frame, animation_snapshot, apply_tray_menu_action,
@@ -11,39 +13,40 @@ use super::{
     handle_update_install_confirmation, hide_main, high_word, history_row_index_at,
     history_scroll_offset_after_wheel, history_scroll_offset_at,
     history_transition_requires_d2d_frame, hovered_history_row_for_cursor,
-    is_tray_activation_event, low_word, main_hit_test, open_settings_after_wndproc,
-    open_track_page, process_main_hit, refresh_history_date_labels, refresh_os_theme,
-    request_history_artwork_at_offset, restore_tray_icon, resume_auto_shazam_after_update,
-    sample_history_scroll, save_auto_update_preference, save_theme_preference,
-    save_ui_language_preference, set_global_shortcut_capture_after_wndproc, set_ui_language,
-    set_update_status, should_hide_main_after_deactivation, should_replace_cached_artwork,
-    should_start_startup_logo, show_main, start_capture, sync_main_timers,
-    system_wheel_scroll_lines, track_tray_context_menu, update_global_shortcut_after_wndproc,
-    update_phase_timers, update_visible_windows, valid_shazam_page_url, AppState, ArrowEdge,
-    ArtworkLoadFailure, ArtworkReady, ArtworkRequestIdentity, BeginPaint, CaptureMode,
-    DefWindowProcW, DestroyIcon, EndPaint, GetCapture, GetDoubleClickTime, GetDpiForWindow,
-    GetWindowLongPtrW, HistoryScrollAnimation, InvalidateRect, KillTimer, MainHit, MainPhase,
-    PopupWindowPlacement, PostMessageW, PostQuitMessage, ReleaseCapture, Renderer, ScreenToClient,
-    SetCapture, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, ThemePreference,
-    TrackMouseEvent, UiLanguage, UpdateInstallConfirmationPayload, UpdateStatus,
-    ValidatedWebTrackUrl, WindowKind, CONTENT_WIDTH, GWLP_USERDATA, HISTORY_HEIGHT,
-    HISTORY_SCROLL_TRANSITION, HWND, LONG_PRESS_TIMEOUT_MS, LPARAM, LRESULT, NIN_BALLOONHIDE,
-    NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, PHASE_TICK_MS, POINT, POPUP_ARROW_HEIGHT, RECT,
-    SINGLE_CLICK_TIMEOUT_MS, SUCCESS_SETTLE_TOTAL, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNORMAL, TIMER_ANIMATION, TIMER_DEFERRED_DEACTIVATION_HIDE,
-    TIMER_HISTORY_SCROLL_SETTLE, TIMER_LONG_PRESS, TIMER_PHASE, TIMER_SINGLE_CLICK,
-    TIMER_UPDATE_CHECK, TIMER_UPDATE_COMPLETION, TME_LEAVE, TOP_HEIGHT, TRACKMOUSEEVENT, VK_ESCAPE,
-    WM_ACTIVATE, WM_ACTIVATEAPP, WM_ACTIVATE_MAIN_POPUP, WM_APPEARANCE_CHANGED,
-    WM_APPLY_POPUP_POSITION, WM_APPLY_WINDOW_VISIBILITY, WM_ARTWORK_LOAD_FINISHED,
-    WM_ARTWORK_READY, WM_CAPTURECHANGED, WM_CAPTURE_LOST, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_GLOBAL_SHORTCUT_CAPTURE, WM_GLOBAL_SHORTCUT_CHANGED, WM_HOTKEY, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LANGUAGE_CHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCDESTROY, WM_OPEN_SETTINGS, WM_OPEN_TRACK_PAGE, WM_OS_THEME_CHANGED, WM_PAINT,
-    WM_RBUTTONUP, WM_REFRESH_RENDER_SIZE, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SHOWWINDOW,
-    WM_SHOW_INITIAL_POPUP, WM_SIZE, WM_THEMECHANGED, WM_TIMECHANGE, WM_TIMER, WM_TRAYICON_MESSAGE,
-    WM_UPDATE_ACTION, WM_UPDATE_AUTO_CHANGED, WM_UPDATE_INSTALL_CONFIRM,
-    WM_UPDATE_WORKER_COMPLETED, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WPARAM,
+    is_tray_activation_event, low_word, main_hit_test, open_track_page, process_main_hit,
+    refresh_history_date_labels, refresh_os_theme, request_history_artwork_at_offset,
+    restore_tray_icon, resume_auto_shazam_after_update, sample_history_scroll,
+    save_auto_update_preference, save_theme_preference, save_ui_language_preference,
+    set_global_shortcut_capture_after_wndproc, set_internal_ui_error, set_ui_language,
+    set_update_error, settings_click_completed, should_hide_main_after_deactivation,
+    should_replace_cached_artwork, should_start_startup_logo, show_main, start_capture,
+    sync_main_timers, system_wheel_scroll_lines, track_tray_context_menu,
+    update_global_shortcut_after_wndproc, update_phase_timers, update_settings_history,
+    update_visible_windows, valid_shazam_page_url, AppState, ArrowEdge, ArtworkLoadFailure,
+    ArtworkReady, ArtworkRequestIdentity, BeginPaint, CaptureMode, DefWindowProcW, DestroyIcon,
+    EndPaint, GetCapture, GetDoubleClickTime, GetDpiForWindow, GetWindowLongPtrW,
+    HistoryScrollAnimation, InvalidateRect, KillTimer, MainHit, MainPhase, PopupWindowPlacement,
+    PostMessageW, PostQuitMessage, ReleaseCapture, Renderer, ScreenToClient, SetCapture, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ThemePreference, TrackMouseEvent, UiErrorText,
+    UiLanguage, UpdateInstallConfirmationPayload, UpdateStatus, ValidatedWebTrackUrl, WindowKind,
+    CONTENT_WIDTH, GWLP_USERDATA, HISTORY_HEIGHT, HISTORY_SCROLL_TRANSITION, HWND,
+    LONG_PRESS_TIMEOUT_MS, LPARAM, LRESULT, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT,
+    NIN_BALLOONUSERCLICK, PHASE_TICK_MS, POINT, POPUP_ARROW_HEIGHT, RECT, SINGLE_CLICK_TIMEOUT_MS,
+    SUCCESS_SETTLE_TOTAL, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL,
+    TIMER_ANIMATION, TIMER_DEFERRED_DEACTIVATION_HIDE, TIMER_HISTORY_SCROLL_SETTLE,
+    TIMER_LONG_PRESS, TIMER_PHASE, TIMER_SINGLE_CLICK, TIMER_UPDATE_CHECK, TIMER_UPDATE_COMPLETION,
+    TME_LEAVE, TOP_HEIGHT, TRACKMOUSEEVENT, VK_ESCAPE, WM_ACTIVATE, WM_ACTIVATEAPP,
+    WM_ACTIVATE_MAIN_POPUP, WM_APPEARANCE_CHANGED, WM_APPLY_POPUP_POSITION,
+    WM_APPLY_WINDOW_VISIBILITY, WM_ARTWORK_LOAD_FINISHED, WM_ARTWORK_READY, WM_CAPTURECHANGED,
+    WM_CAPTURE_LOST, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_GLOBAL_SHORTCUT_CAPTURE,
+    WM_GLOBAL_SHORTCUT_CHANGED, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LANGUAGE_CHANGED,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_OPEN_TRACK_PAGE,
+    WM_OS_THEME_CHANGED, WM_PAINT, WM_RBUTTONUP, WM_REFRESH_RENDER_SIZE, WM_SETFOCUS,
+    WM_SETTINGCHANGE, WM_SETTINGS_PRESENTED, WM_SHOWWINDOW, WM_SHOW_INITIAL_POPUP, WM_SIZE,
+    WM_THEMECHANGED, WM_TIMECHANGE, WM_TIMER, WM_TRAYICON_MESSAGE, WM_UPDATE_ACTION,
+    WM_UPDATE_AUTO_CHANGED, WM_UPDATE_INSTALL_CONFIRM, WM_UPDATE_WORKER_COMPLETED,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WPARAM,
 };
 use super::{message_payload, recognition::poll_recognition_events};
 use std::{
@@ -194,6 +197,36 @@ fn dpi_suggested_bounds(lparam: LPARAM) -> Option<(RECT, i32, i32)> {
     Some((rect, width, height))
 }
 
+/// Rebuild the window renderer from device-independent factories and current
+/// UI state after the previous graphics device was removed or reset.
+///
+/// # Safety
+/// `hwnd`, `data`, and `app` must belong to the current UI-thread callback.
+#[deny(unsafe_op_in_unsafe_fn)]
+unsafe fn create_renderer_for_window(
+    hwnd: HWND,
+    data: &WindowData,
+    app: &AppState,
+) -> windows::core::Result<Renderer> {
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    unsafe {
+        Renderer::new(
+            hwnd,
+            app.d2d_factory.clone(),
+            app.dwrite_factory.clone(),
+            app.compositor.clone(),
+            dpi,
+            app.arrow_edge,
+            app.arrow_center,
+            app.theme_generation,
+            app.theme,
+            app.system_foreground,
+            data.kind,
+            app.startup_animation_pending,
+        )
+    }
+}
+
 /// Handle painting without keeping mutable app state borrowed while GDI may
 /// synchronously dispatch `WM_NCPAINT` or `WM_ERASEBKGND` from `BeginPaint`.
 ///
@@ -215,6 +248,20 @@ unsafe fn paint_window(hwnd: HWND) -> LRESULT {
         // because they can dispatch synchronous paint-related messages.
         let data = unsafe { &mut *data_ptr };
         let app = unsafe { &mut *data.app };
+        if data.renderer.is_none() {
+            match unsafe { create_renderer_for_window(hwnd, data, app) } {
+                Ok(renderer) => data.renderer = Some(renderer),
+                Err(error) => {
+                    set_internal_ui_error(
+                        app,
+                        "ui.renderer_create_failed",
+                        Some(error.code().0),
+                        UiErrorText::Internal,
+                    );
+                }
+            }
+        }
+        let mut renderer_device_lost = false;
         if let Some(renderer) = data.renderer.as_mut() {
             let result_overlay_matches =
                 data.kind == WindowKind::Main && renderer.result_overlay_matches_current(app);
@@ -229,16 +276,58 @@ unsafe fn paint_window(hwnd: HWND) -> LRESULT {
                     }
                     Err(error) => {
                         app.status_text_composition_ready = false;
-                        app.message = Some(format!("Windows Composition update failed: {error}"));
+                        if is_device_lost_hresult(error.code()) {
+                            renderer_device_lost = true;
+                        } else {
+                            set_internal_ui_error(
+                                app,
+                                "ui.composition_update_failed",
+                                Some(error.code().0),
+                                UiErrorText::Internal,
+                            );
+                        }
                     }
                 }
             }
-            // SAFETY: Renderer resources are used on the owning UI thread;
-            // `app` and renderer remain live throughout the synchronous draw.
-            let draw_result = unsafe { renderer.draw(app, data.kind) };
-            app.history_composition_ready = draw_result.as_ref().copied().unwrap_or(false);
-            if let Err(error) = draw_result {
-                app.message = Some(format!("描画エラー: {error}"));
+            if !renderer_device_lost {
+                // SAFETY: Renderer resources are used on the owning UI thread;
+                // `app` and renderer remain live throughout the synchronous draw.
+                let draw_result = unsafe { renderer.draw(app, data.kind) };
+                app.history_composition_ready = draw_result.as_ref().copied().unwrap_or(false);
+                if let Err(error) = draw_result {
+                    if is_device_lost_hresult(error.code()) {
+                        renderer_device_lost = true;
+                    } else {
+                        set_internal_ui_error(
+                            app,
+                            "ui.draw_failed",
+                            Some(error.code().0),
+                            UiErrorText::Internal,
+                        );
+                    }
+                }
+            }
+        }
+        if renderer_device_lost {
+            super::internal_log::log_internal_error("graphics.device_lost", None);
+            app.status_text_composition_ready = false;
+            app.history_composition_ready = false;
+            app.result_overlay_composition_ready = false;
+            app.history_scroll_composition_ready = false;
+            data.renderer = None;
+            match unsafe { create_renderer_for_window(hwnd, data, app) } {
+                Ok(renderer) => {
+                    data.renderer = Some(renderer);
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                }
+                Err(error) => {
+                    set_internal_ui_error(
+                        app,
+                        "ui.renderer_recovery_failed",
+                        Some(error.code().0),
+                        UiErrorText::Internal,
+                    );
+                }
             }
         }
         if data.kind == WindowKind::Main {
@@ -461,8 +550,33 @@ pub(super) unsafe extern "system" fn window_proc(
             message,
             lparam.0,
         ) {
+            // A hidden popup keeps its Composition tree alive. Make the new
+            // placement (and any resulting DPI change) take effect while the
+            // HWND is still hidden, then paint the current app state before
+            // exposing those retained visuals. Otherwise the previous status
+            // label and an empty/stale history surface can flash on tray open.
+            // No WindowData/AppState borrow is held here, so SetWindowPos may
+            // safely dispatch size/DPI messages and paint_window can take its
+            // normal UI-thread borrows.
             // SAFETY: This is the active target HWND and the registered
             // placement is produced by the app's bounded popup-position logic.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    placement.x,
+                    placement.y,
+                    placement.width,
+                    placement.height,
+                    SWP_NOACTIVATE,
+                )
+            };
+            // SAFETY: This main HWND is live and its invalid region was queued
+            // by show_main. Painting here updates Composition surfaces before
+            // the next SetWindowPos makes the popup visible.
+            let _ = unsafe { paint_window(hwnd) };
+            // SAFETY: Reuse the already-applied placement and show without
+            // activating; foreground activation is posted separately.
             let _ = unsafe {
                 SetWindowPos(
                     hwnd,
@@ -514,12 +628,16 @@ pub(super) unsafe extern "system" fn window_proc(
         // SAFETY: The active main HWND is passed to the track-navigation helper;
         // no WindowData/AppState reference is retained across shell calls.
         if let Err(error) = unsafe { open_track_page(hwnd, &url) } {
-            eprintln!("OpenShazam could not launch the Shazam page: {error}");
             if !app_ptr.is_null() {
                 // SAFETY: AppState outlives all owned HWNDs, including a nested
                 // shell activation while this callback is on the stack.
                 let app = unsafe { &mut *app_ptr };
-                app.message = Some("Could not open the track page".to_owned());
+                set_internal_ui_error(
+                    app,
+                    "ui.track_page_launch_failed",
+                    Some(error.code().0),
+                    UiErrorText::TrackPage,
+                );
                 if app.main_hwnd == hwnd {
                     // SAFETY: The HWND is checked against the live app; this
                     // schedules repaint work without borrowing the app state.
@@ -576,9 +694,10 @@ pub(super) unsafe extern "system" fn window_proc(
             if let Some(data_ptr) = window_data(hwnd) {
                 if (*data_ptr).kind == WindowKind::Main && GetCapture() != hwnd {
                     let app = &mut *(*data_ptr).app;
-                    if app.mouse_down_center {
+                    if app.mouse_down_center || app.mouse_down_settings {
                         let _ = KillTimer(Some(hwnd), TIMER_LONG_PRESS);
                         app.mouse_down_center = false;
+                        app.mouse_down_settings = false;
                         app.long_press_consumed = false;
                         if app.visible {
                             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -658,16 +777,6 @@ pub(super) unsafe extern "system" fn window_proc(
         return unsafe { apply_tray_menu_action(&mut *app_ptr, selected) };
     }
 
-    // This must run before general message dispatch takes mutable references to
-    // WindowData or AppState: showing WinUI synchronously re-enters this WndProc.
-    if message == WM_OPEN_SETTINGS {
-        // SAFETY: The active owner HWND retains its userdata through this dispatch.
-        let Some(data_ptr) = (unsafe { window_data(hwnd) }) else {
-            return LRESULT(0);
-        };
-        // SAFETY: The helper queues WinUI work until this WndProc returns.
-        return unsafe { open_settings_after_wndproc((*data_ptr).app) };
-    }
     if message == WM_GLOBAL_SHORTCUT_CHANGED || message == WM_GLOBAL_SHORTCUT_CAPTURE {
         // SAFETY: The active owner HWND retains its userdata through this dispatch.
         let Some(data_ptr) = (unsafe { window_data(hwnd) }) else {
@@ -724,6 +833,30 @@ pub(super) unsafe extern "system" fn window_proc(
                     if app_ptr.is_null() {
                         return LRESULT(0);
                     }
+                    if (*app_ptr).mouse_down_settings {
+                        let should_open = {
+                            let app = &mut *app_ptr;
+                            let (x, y) = client_dips(hwnd, lparam);
+                            let body_top = if app.arrow_edge == ArrowEdge::Top {
+                                POPUP_ARROW_HEIGHT as f32
+                            } else {
+                                0.0
+                            };
+                            let released_on_settings =
+                                main_hit_test(app, x, y, body_top) == MainHit::Settings;
+                            app.mouse_down_settings = false;
+                            settings_click_completed(true, released_on_settings)
+                        };
+                        if GetCapture() == hwnd {
+                            let _ = ReleaseCapture();
+                        }
+                        if should_open {
+                            let app = &mut *app_ptr;
+                            process_main_hit(app, MainHit::Settings);
+                            update_visible_windows(app);
+                        }
+                        return LRESULT(0);
+                    }
                     if (*app_ptr).mouse_down_center {
                         prepare_main_button_capture_release(hwnd, &mut *app_ptr);
                         if GetCapture() == hwnd {
@@ -755,16 +888,21 @@ pub(super) unsafe extern "system" fn window_proc(
                     } else {
                         0.0
                     };
+                    let hit = main_hit_test(&*app_ptr, x, y, body_top);
+                    let capture_center = hit == MainHit::CenterButton;
                     let should_capture = {
                         let app = &mut *app_ptr;
-                        app.mouse_down_center =
-                            main_hit_test(app, x, y, body_top) == MainHit::CenterButton;
+                        app.mouse_down_center = hit == MainHit::CenterButton;
+                        app.mouse_down_settings = hit == MainHit::Settings;
                         app.long_press_consumed = false;
-                        app.mouse_down_center
+                        app.mouse_down_center || app.mouse_down_settings
                     };
                     if should_capture {
                         let _ = SetCapture(hwnd);
-                        let _ = SetTimer(Some(hwnd), TIMER_LONG_PRESS, LONG_PRESS_TIMEOUT_MS, None);
+                        if capture_center {
+                            let _ =
+                                SetTimer(Some(hwnd), TIMER_LONG_PRESS, LONG_PRESS_TIMEOUT_MS, None);
+                        }
                     }
                     return LRESULT(0);
                 }
@@ -798,6 +936,13 @@ pub(super) unsafe extern "system" fn window_proc(
         let app = &mut *data.app;
 
         match message {
+            WM_SETTINGS_PRESENTED if data.kind == WindowKind::Main => {
+                if app.visible {
+                    hide_main(app);
+                    update_visible_windows(app);
+                }
+                LRESULT(0)
+            }
             WM_UPDATE_WORKER_COMPLETED if data.kind == WindowKind::Main => {
                 drain_update_worker_completions(app);
                 LRESULT(0)
@@ -811,9 +956,9 @@ pub(super) unsafe extern "system" fn window_proc(
                                 .store(enabled, Ordering::Release);
                             Ok(())
                         }
-                        Err(error) => Err(format!("Windows error {error}")),
+                        Err(_) => Err(()),
                     },
-                    Err(_) => Err("the update installer could not be synchronized".to_owned()),
+                    Err(_) => Err(()),
                 };
                 match result {
                     Ok(()) => {
@@ -825,12 +970,12 @@ pub(super) unsafe extern "system" fn window_proc(
                             begin_update_check(app, false);
                         }
                     }
-                    Err(error) => {
-                        set_update_status(
+                    Err(()) => {
+                        set_update_error(
                             app,
-                            UpdateStatus::Error,
                             "",
-                            &format!("Could not save automatic update setting: {error}."),
+                            "update.preference_save_failed",
+                            UiErrorText::UpdatePreference,
                         );
                     }
                 }
@@ -1011,6 +1156,8 @@ pub(super) unsafe extern "system" fn window_proc(
             {
                 refresh_os_theme(app);
                 refresh_history_date_labels(&mut app.history);
+                refresh_history_date_labels(&mut app.all_history);
+                update_settings_history(app);
                 update_visible_windows(app);
                 LRESULT(0)
             }
@@ -1029,13 +1176,18 @@ pub(super) unsafe extern "system" fn window_proc(
                     return LRESULT(0);
                 };
                 if let Err(error) = save_ui_language_preference(language) {
-                    eprintln!(
-                        "OpenShazam could not save the display language (Windows error {error})."
+                    set_internal_ui_error(
+                        app,
+                        "ui.language_preference_save_failed",
+                        Some(error),
+                        UiErrorText::Internal,
                     );
                     return LRESULT(0);
                 }
                 set_ui_language(language);
                 refresh_history_date_labels(&mut app.history);
+                refresh_history_date_labels(&mut app.all_history);
+                update_settings_history(app);
                 if let Some(renderer) = data.renderer.as_mut() {
                     match renderer.update_composition(animation_snapshot(app)) {
                         Ok(()) => {
@@ -1044,9 +1196,12 @@ pub(super) unsafe extern "system" fn window_proc(
                         }
                         Err(error) => {
                             app.status_text_composition_ready = false;
-                            app.message = Some(format!(
-                                "Windows Composition language update failed: {error}"
-                            ));
+                            set_internal_ui_error(
+                                app,
+                                "ui.composition_language_update_failed",
+                                Some(error.code().0),
+                                UiErrorText::Internal,
+                            );
                         }
                     }
                 }
@@ -1080,7 +1235,12 @@ pub(super) unsafe extern "system" fn window_proc(
                         }
                         data.renderer = Some(renderer);
                     }
-                    Err(error) => app.message = Some(format!("Direct2D初期化失敗: {error}")),
+                    Err(error) => set_internal_ui_error(
+                        app,
+                        "ui.renderer_initialization_failed",
+                        Some(error.code().0),
+                        UiErrorText::Internal,
+                    ),
                 }
                 LRESULT(0)
             }
@@ -1117,18 +1277,26 @@ pub(super) unsafe extern "system" fn window_proc(
                 } else {
                     0.0
                 };
-                if main_hit_test(app, x, y, body_top) == MainHit::CenterButton {
+                let hit = main_hit_test(app, x, y, body_top);
+                if hit == MainHit::CenterButton {
                     app.mouse_down_center = true;
+                    app.mouse_down_settings = false;
                     app.long_press_consumed = true;
                     if capture_mode_in_progress(&app.phase) == Some(CaptureMode::Auto) {
                         cancel_capture(app);
                     } else {
                         start_capture(app, CaptureMode::Auto);
                     }
+                } else if hit == MainHit::Settings {
+                    app.mouse_down_center = false;
+                    app.mouse_down_settings = true;
+                    app.long_press_consumed = false;
+                    let _ = SetCapture(hwnd);
                 } else {
                     app.mouse_down_center = false;
+                    app.mouse_down_settings = false;
                     app.long_press_consumed = false;
-                    process_main_hit(app, main_hit_test(app, x, y, body_top));
+                    process_main_hit(app, hit);
                 }
                 update_visible_windows(app);
                 LRESULT(0)
@@ -1143,7 +1311,10 @@ pub(super) unsafe extern "system" fn window_proc(
                     0.0
                 };
                 let hit = main_hit_test(app, x, y, body_top);
-                process_main_hit(app, hit);
+                app.mouse_down_settings = false;
+                if hit != MainHit::Settings {
+                    process_main_hit(app, hit);
+                }
                 update_visible_windows(app);
                 LRESULT(0)
             }
@@ -1171,8 +1342,12 @@ pub(super) unsafe extern "system" fn window_proc(
                             }
                             Err(error) => {
                                 app.status_text_composition_ready = false;
-                                app.message =
-                                    Some(format!("Windows Composition update failed: {error}"));
+                                set_internal_ui_error(
+                                    app,
+                                    "ui.composition_update_failed",
+                                    Some(error.code().0),
+                                    UiErrorText::Internal,
+                                );
                             }
                         }
                     }
@@ -1264,8 +1439,12 @@ pub(super) unsafe extern "system" fn window_proc(
                                 }
                                 Err(error) => {
                                     app.status_text_composition_ready = false;
-                                    app.message =
-                                        Some(format!("Windows Composition update failed: {error}"));
+                                    set_internal_ui_error(
+                                        app,
+                                        "ui.composition_update_failed",
+                                        Some(error.code().0),
+                                        UiErrorText::Internal,
+                                    );
                                     app.startup_animation_pending = false;
                                 }
                             }
@@ -1493,9 +1672,7 @@ pub(super) unsafe extern "system" fn window_proc(
                         move || commands.request_shutdown(),
                     );
                     if let Err(error) = start_result {
-                        eprintln!(
-                            "OpenShazam could not create the controller shutdown waiter; requested shutdown without joining: {error}"
-                        );
+                        log_internal_failure("recognition.shutdown_waiter_start_failed", &error);
                     }
                 }
                 PostQuitMessage(0);

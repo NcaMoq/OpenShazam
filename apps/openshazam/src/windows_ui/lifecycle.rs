@@ -1,14 +1,17 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use super::internal_log::log_internal_error;
 use super::recognition::start_capture;
 use super::{
     add_tray_icon, begin_update_check, create_window, foreground_for_theme, load_application_icon,
-    register_global_shortcut, request_history_artwork_at_offset, restore_history_tracks,
+    open_settings_after_wndproc, popup_history_tracks, register_global_shortcut,
+    request_history_artwork_at_offset, restore_history_tracks, set_internal_ui_error,
     set_ui_language, theme_from_ui_settings, wide, AppState, ArrowEdge, CaptureMode, MainPhase,
-    StatusTextAlternator, ThemePreference, UiLanguage, UiLevels, UpdateStatus, WindowKind,
-    APP_ICON_RESOURCE_ID, APP_USER_MODEL_ID, CLASS_NAME, CONTENT_WIDTH, GLOBAL_SHORTCUT_ID_PRIMARY,
-    MAIN_WINDOW_HEIGHT, MAIN_WINDOW_WIDTH, TIMER_UPDATE_CHECK, TRAY_TASKBAR_CREATED_NAME,
-    UPDATE_CHECK_INTERVAL_MS, WM_OS_THEME_CHANGED, WM_SHOW_INITIAL_POPUP,
+    StatusTextAlternator, ThemePreference, UiErrorText, UiLanguage, UiLevels, UpdateStatus,
+    WindowKind, APP_ICON_RESOURCE_ID, APP_USER_MODEL_ID, CLASS_NAME, CONTENT_WIDTH,
+    GLOBAL_SHORTCUT_ID_PRIMARY, MAIN_WINDOW_HEIGHT, MAIN_WINDOW_WIDTH, TIMER_UPDATE_CHECK,
+    TRAY_TASKBAR_CREATED_NAME, UPDATE_CHECK_INTERVAL_MS, WM_OPEN_SETTINGS, WM_OS_THEME_CHANGED,
+    WM_SHOW_INITIAL_POPUP,
 };
 use super::{notifications, single_instance, ui_model, window_proc::window_proc};
 use super::{
@@ -106,7 +109,8 @@ unsafe fn destroy_owned_window(app_ptr: *mut AppState, kind: WindowKind) -> bool
     // SAFETY: `hwnd` was read from the still-owned AppState immediately above;
     // WndProc may reenter, but the allocation remains alive for that callback.
     if let Err(error) = unsafe { DestroyWindow(hwnd) } {
-        eprintln!("OpenShazam could not destroy its {kind:?} window: {error}");
+        let _ = kind;
+        log_internal_error("ui.window_destroy_failed", Some(error.code().0));
     }
     // SAFETY: The unique AppState box remains allocated, and no mutable Rust
     // reference was kept across the potentially reentrant DestroyWindow call.
@@ -143,7 +147,7 @@ pub(crate) fn run(start_hidden: bool) -> Result<(), Box<dyn std::error::Error>> 
         if let Err(error) =
             SetCurrentProcessExplicitAppUserModelID(PCWSTR(app_user_model_id.as_ptr()))
         {
-            eprintln!("OpenShazam could not set its Windows notification identity: {error}");
+            log_internal_error("ui.notification_identity_failed", Some(error.code().0));
         }
         let silent_startup = start_hidden;
         let (instance_mutex, already_running) = single_instance::acquire_single_instance_mutex()?;
@@ -154,14 +158,14 @@ pub(crate) fn run(start_hidden: bool) -> Result<(), Box<dyn std::error::Error>> 
             if !silent_startup
                 && !single_instance::activate_existing_instance(CLASS_NAME, WM_SHOW_INITIAL_POPUP)
             {
-                eprintln!("OpenShazam is already running, but its window could not be activated.");
+                log_internal_error("ui.existing_instance_activation_failed", None);
             }
             drop(instance_mutex);
             return Ok(());
         }
         let _instance_mutex = instance_mutex;
         if let Err(error) = register_notification_application() {
-            eprintln!("OpenShazam could not register its Windows notification icon: {error}");
+            log_internal_error("ui.notification_registration_failed", Some(error.code().0));
         }
         let instance = GetModuleHandleW(None)?;
         let class_name = wide(CLASS_NAME);
@@ -194,7 +198,8 @@ pub(crate) fn run(start_hidden: bool) -> Result<(), Box<dyn std::error::Error>> 
         let pending_update_read =
             crate::windows_update::consume_pending_update_result(env!("CARGO_PKG_VERSION"));
         if let Err(error) = crate::windows_update::cleanup_obsolete_update_artifacts() {
-            eprintln!("OpenShazam could not clean old update downloads: {error}");
+            let _ = error;
+            log_internal_error("update.obsolete_download_cleanup_failed", None);
         }
         let (
             initial_update_status,
@@ -218,7 +223,8 @@ pub(crate) fn run(start_hidden: bool) -> Result<(), Box<dyn std::error::Error>> 
             },
             Ok(None) => (UpdateStatus::Idle, String::new(), String::new(), None),
             Err(error) => {
-                eprintln!("OpenShazam could not verify the previous update result: {error}");
+                let _ = error;
+                log_internal_error("update.previous_result_read_failed", None);
                 (
                     UpdateStatus::Error,
                     String::new(),
@@ -227,16 +233,16 @@ pub(crate) fn run(start_hidden: bool) -> Result<(), Box<dyn std::error::Error>> 
                 )
             }
         };
-        let (history_store, history) = match HistoryStore::open() {
+        let (history_store, all_history) = match HistoryStore::open() {
             Ok((store, entries)) => (Some(store), restore_history_tracks(entries)),
             Err(error) => {
-                eprintln!(
-                    "OpenShazam could not restore persistent history; new results remain in memory only: {error}"
-                );
+                let _ = error;
+                log_internal_error("history.restore_failed", None);
                 (None, Vec::new())
             }
         };
-        let next_display_id = history.len() as u64 + 1;
+        let history = popup_history_tracks(&all_history);
+        let next_display_id = all_history.len() as u64 + 1;
         let (system_theme, os_foreground) = theme_from_ui_settings(&theme_settings)?;
         let theme = theme_preference.resolve(system_theme);
         let system_foreground = match theme_preference {
@@ -277,6 +283,7 @@ pub(crate) fn run(start_hidden: bool) -> Result<(), Box<dyn std::error::Error>> 
             theme_changed_token: None,
             system_foreground,
             phase: MainPhase::Ready,
+            all_history,
             history,
             history_transition: None,
             history_composition_ready: false,
@@ -304,6 +311,7 @@ pub(crate) fn run(start_hidden: bool) -> Result<(), Box<dyn std::error::Error>> 
             arrow_edge: ArrowEdge::Top,
             arrow_center: (CONTENT_WIDTH * 0.5) as f32,
             mouse_down_center: false,
+            mouse_down_settings: false,
             long_press_consumed: false,
             single_click_pending: false,
             recognition_controller: None,
@@ -395,7 +403,7 @@ pub(crate) fn run(start_hidden: bool) -> Result<(), Box<dyn std::error::Error>> 
             None,
         ) == 0
         {
-            eprintln!("Could not schedule the daily Shazam update check.");
+            log_internal_error("ui.update_check_timer_schedule_failed", None);
         }
         if startup_update_result.is_none() {
             begin_update_check(&mut *app_ptr, false);
@@ -406,10 +414,12 @@ pub(crate) fn run(start_hidden: bool) -> Result<(), Box<dyn std::error::Error>> 
                 (*app_ptr).global_shortcut_registration_id = Some(GLOBAL_SHORTCUT_ID_PRIMARY);
             }
             Err(error) => {
-                eprintln!("Could not register global Shazam shortcut (error {error}).");
-                (*app_ptr).message = Some(format!(
-                    "Could not register global Shazam shortcut (Windows error {error})."
-                ));
+                set_internal_ui_error(
+                    &mut *app_ptr,
+                    "ui.shortcut_registration_failed",
+                    Some(error),
+                    UiErrorText::Shortcut,
+                );
             }
         }
         // Let Explorer finish publishing the notification icon before asking
@@ -431,6 +441,13 @@ pub(crate) fn run(start_hidden: bool) -> Result<(), Box<dyn std::error::Error>> 
                 if message.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
                     running = false;
                     break;
+                }
+                if message.message == WM_OPEN_SETTINGS && message.hwnd == (*app_ptr).main_hwnd {
+                    // Run the WinUI host after the input WndProc has returned.
+                    // Showing the owned window synchronously dispatches more
+                    // messages to the popup, so never do this from its WndProc.
+                    let _ = open_settings_after_wndproc(app_ptr);
+                    continue;
                 }
                 if (*app_ptr)
                     .settings_host
@@ -457,9 +474,7 @@ pub(crate) fn run(start_hidden: bool) -> Result<(), Box<dyn std::error::Error>> 
         }
         let _ = destroy_owned_window(app_ptr, WindowKind::Main);
         if !owned_window_handles_are_clear((*app_ptr).main_hwnd) {
-            eprintln!(
-                "OpenShazam is retaining UI state because a window could not be destroyed safely."
-            );
+            log_internal_error("ui.window_shutdown_incomplete", None);
             retain_app_until_process_exit(app_ptr, _sta_apartment);
             std::mem::forget(_instance_mutex);
             return Err(Box::new(std::io::Error::other(
@@ -568,12 +583,16 @@ unsafe fn register_notification_application() -> windows::core::Result<()> {
     // SAFETY: The path allocation is released exactly once after conversion.
     unsafe { CoTaskMemFree(Some(programs.0.cast())) };
     let programs_path = programs_path?;
-    let shortcut_path_string = format!("{programs_path}\\Shazam.lnk");
-    let legacy_shortcut_path = format!("{programs_path}\\OpenShazam.lnk");
+    let shortcut_path_string = format!("{programs_path}\\OpenShazam.lnk");
+    let legacy_shortcut_path = format!("{programs_path}\\Shazam.lnk");
     if !std::path::Path::new(&shortcut_path_string).exists() {
-        // Rename the shortcut created by older builds so Start and toast
-        // surfaces use the public product name after an in-place update.
+        // Rename the legacy shortcut so Start and toast surfaces use the
+        // OpenShazam product name after an in-place update.
         let _ = std::fs::rename(&legacy_shortcut_path, &shortcut_path_string);
+    } else {
+        // Remove the old root-level shortcut when both names exist after an
+        // installer upgrade.
+        let _ = std::fs::remove_file(&legacy_shortcut_path);
     }
     let shortcut_path = wide(&shortcut_path_string);
 
@@ -660,7 +679,9 @@ mod tests {
     fn app_state_is_releasable_only_after_every_owned_window_is_destroyed() {
         let closed = HWND::default();
         assert!(owned_window_handles_are_clear(closed));
-        assert!(!owned_window_handles_are_clear(HWND(1usize as *mut _)));
+        assert!(!owned_window_handles_are_clear(HWND(
+            std::ptr::dangling_mut::<std::ffi::c_void>()
+        )));
     }
 
     #[test]

@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $dist = (Resolve-Path -LiteralPath $Directory -ErrorAction Stop).Path
-foreach ($name in @('openshazam.exe', 'OpenShazam.SettingsHost.dll', 'Microsoft.WindowsAppRuntime.Bootstrap.dll')) {
+foreach ($name in @('OpenShazam.exe', 'OpenShazam.SettingsHost.dll', 'Microsoft.WindowsAppRuntime.Bootstrap.dll')) {
     $path = Join-Path $dist $name
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "Missing $path. Run tools/build-windows.ps1 first."
@@ -18,6 +18,7 @@ foreach ($name in @('openshazam.exe', 'OpenShazam.SettingsHost.dll', 'Microsoft.
 # WinUI XAML host initialization order without interacting with the user's UI.
 $source = @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -57,6 +58,15 @@ public static class OpenShazamSettingsHostSmoke
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct MonitorInfo
+    {
+        public uint Size;
+        public Rect Monitor;
+        public Rect Work;
+        public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     public struct Point
     {
         public int X;
@@ -73,6 +83,15 @@ public static class OpenShazamSettingsHostSmoke
         public Point MaxTrackSize;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SettingsHistoryItem
+    {
+        public IntPtr Title;
+        public IntPtr Artist;
+        public IntPtr RecognizedAt;
+        public IntPtr PageUrl;
+    }
+
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int BootstrapInitialize(uint release, [MarshalAs(UnmanagedType.LPWStr)] string tag, ulong minVersion);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -82,9 +101,28 @@ public static class OpenShazamSettingsHostSmoke
         uint shortcutModifiers, uint shortcutKey, uint languageId,
         [MarshalAs(UnmanagedType.LPWStr)] string version);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void SettingsSetHistory(IntPtr items, UIntPtr count);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SettingsHistoryDiagnostics
+    {
+        public UIntPtr SnapshotCount;
+        public UIntPtr RenderedCount;
+        public int SelectedPage;
+        public int HistoryVisible;
+        public int RefreshError;
+        public double HistoryViewerWidth;
+        public double HistoryViewerHeight;
+        public double HistoryItemsWidth;
+        public double HistoryItemsHeight;
+    }
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void SettingsGetHistoryDiagnostics(out SettingsHistoryDiagnostics diagnostics);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate IntPtr SettingsFailureStage();
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void SettingsShutdown();
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int SettingsCaptionButtonsAreTransparent();
 
     private const uint LoadLibrarySearchDllLoadDir = 0x00000100;
     private const uint LoadLibrarySearchSystem32 = 0x00000800;
@@ -108,10 +146,18 @@ public static class OpenShazamSettingsHostSmoke
     private static extern IntPtr GetWindowLongPtrW(IntPtr window, int index);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool IsZoomed(IntPtr window);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool ShowWindow(IntPtr window, int command);
     [DllImport("user32.dll")]
     private static extern IntPtr GetActiveWindow();
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo info);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter,
         int x, int y, int width, int height, uint flags);
@@ -119,6 +165,8 @@ public static class OpenShazamSettingsHostSmoke
     private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("dwmapi.dll", SetLastError = true)]
+    private static extern int DwmGetWindowAttribute(IntPtr window, uint attribute, out int value, uint size);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool PrintWindow(IntPtr window, IntPtr deviceContext, uint flags);
     [DllImport("user32.dll", SetLastError = true)]
@@ -158,7 +206,9 @@ public static class OpenShazamSettingsHostSmoke
         string dpiChangeSummary = "DPI change message check not run";
         string alignmentSummary = "alignment check not run";
         string appearanceDropdownSummary = "appearance dropdown check not run";
+        string historySummary = "history check not run";
         string closeActivationSummary = "close activation check not run";
+        string settingsWindowSummary = "Settings window lifecycle check not run";
         IntPtr desktop = IntPtr.Zero;
         var thread = new Thread(() =>
         {
@@ -221,7 +271,10 @@ public static class OpenShazamSettingsHostSmoke
                 settingsHost = LoadLibraryExW(System.IO.Path.Combine(directory, "OpenShazam.SettingsHost.dll"), IntPtr.Zero, ProductDllSearchFlags);
                 if (settingsHost == IntPtr.Zero) throw new InvalidOperationException("Load Settings host: " + Marshal.GetLastWin32Error());
                 var show = Marshal.GetDelegateForFunctionPointer<SettingsShow>(GetProcAddress(settingsHost, "OpenShazamSettingsShow"));
+                var setHistory = Marshal.GetDelegateForFunctionPointer<SettingsSetHistory>(GetProcAddress(settingsHost, "OpenShazamSettingsSetHistory"));
+                var getHistoryDiagnostics = Marshal.GetDelegateForFunctionPointer<SettingsGetHistoryDiagnostics>(GetProcAddress(settingsHost, "OpenShazamSettingsGetHistoryDiagnostics"));
                 var getFailureStage = Marshal.GetDelegateForFunctionPointer<SettingsFailureStage>(GetProcAddress(settingsHost, "OpenShazamSettingsGetLastFailureStage"));
+                var captionButtonsTransparent = Marshal.GetDelegateForFunctionPointer<SettingsCaptionButtonsAreTransparent>(GetProcAddress(settingsHost, "OpenShazamSettingsCaptionButtonsAreTransparent"));
                 shutdownSettings = Marshal.GetDelegateForFunctionPointer<SettingsShutdown>(GetProcAddress(settingsHost, "OpenShazamSettingsShutdown"));
 
                 stage = "create visible isolated-desktop owner window";
@@ -236,6 +289,38 @@ public static class OpenShazamSettingsHostSmoke
                     throw new InvalidOperationException(
                         "Settings host returned HRESULT 0x" + hr.ToString("X8") +
                         " while executing: " + nativeStage);
+                }
+
+                stage = "seed more than one hundred Settings history rows";
+                const int settingsHistoryCount = 165;
+                int historyItemSize = Marshal.SizeOf(typeof(SettingsHistoryItem));
+                IntPtr historyItems = Marshal.AllocHGlobal(historyItemSize * settingsHistoryCount);
+                var historyStrings = new List<IntPtr>(settingsHistoryCount * 4);
+                try
+                {
+                    for (int index = 0; index < settingsHistoryCount; index++)
+                    {
+                        var item = new SettingsHistoryItem
+                        {
+                            Title = Marshal.StringToHGlobalUni(
+                                "OpenShazam history smoke row " + index.ToString("D3")),
+                            Artist = Marshal.StringToHGlobalUni("Settings host integration test"),
+                            RecognizedAt = Marshal.StringToHGlobalUni("2026-12-26 12:00"),
+                            PageUrl = Marshal.StringToHGlobalUni(String.Empty),
+                        };
+                        historyStrings.Add(item.Title);
+                        historyStrings.Add(item.Artist);
+                        historyStrings.Add(item.RecognizedAt);
+                        historyStrings.Add(item.PageUrl);
+                        Marshal.StructureToPtr(
+                            item, IntPtr.Add(historyItems, historyItemSize * index), false);
+                    }
+                    setHistory(historyItems, new UIntPtr((uint)settingsHistoryCount));
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(historyItems);
+                    foreach (IntPtr value in historyStrings) Marshal.FreeHGlobal(value);
                 }
 
                 stage = "pump hidden desktop for XAML callbacks";
@@ -255,6 +340,45 @@ public static class OpenShazamSettingsHostSmoke
                 IntPtr settingsWindow = FindWindowW("OpenShazamWinUI3Preferences", null);
                 if (settingsWindow == IntPtr.Zero || !IsWindowVisible(settingsWindow))
                     throw new InvalidOperationException("Settings top-level window was not visible.");
+                if (IsWindowVisible(owner))
+                    throw new InvalidOperationException(
+                        "The popup owner should be hidden at the same time Settings is uncloaked.");
+                IntPtr settingsMonitor = MonitorFromWindow(settingsWindow, 2); // MONITOR_DEFAULTTONEAREST
+                IntPtr ownerMonitor = MonitorFromWindow(owner, 2);
+                uint dpi = GetDpiForWindow(settingsWindow);
+                uint ownerDpi = GetDpiForWindow(owner);
+                if (settingsMonitor == IntPtr.Zero || settingsMonitor != ownerMonitor || dpi != ownerDpi)
+                    throw new InvalidOperationException(
+                        "Settings should open on the popup monitor at its DPI. " +
+                        "ownerDpi=" + ownerDpi + "; settingsDpi=" + dpi + "; ownerMonitor=" +
+                        ownerMonitor + "; settingsMonitor=" + settingsMonitor);
+                Rect settingsBounds;
+                var monitorInfo = new MonitorInfo { Size = (uint)Marshal.SizeOf(typeof(MonitorInfo)) };
+                if (!GetWindowRect(settingsWindow, out settingsBounds) ||
+                    !GetMonitorInfoW(settingsMonitor, ref monitorInfo))
+                    throw new InvalidOperationException(
+                        "Could not read the popup monitor or Settings bounds. " + Marshal.GetLastWin32Error());
+                int workCenterX = (monitorInfo.Work.Left + monitorInfo.Work.Right) / 2;
+                int workCenterY = (monitorInfo.Work.Top + monitorInfo.Work.Bottom) / 2;
+                int settingsCenterX = (settingsBounds.Left + settingsBounds.Right) / 2;
+                int settingsCenterY = (settingsBounds.Top + settingsBounds.Bottom) / 2;
+                if (Math.Abs(settingsCenterX - workCenterX) > 2 ||
+                    Math.Abs(settingsCenterY - workCenterY) > 2)
+                    throw new InvalidOperationException(
+                        "Settings should be centered on the popup monitor work area. " +
+                        "windowCenter=" + settingsCenterX + "," + settingsCenterY +
+                        "; monitorCenter=" + workCenterX + "," + workCenterY);
+                int cloakState;
+                int cloakHr = DwmGetWindowAttribute(settingsWindow, 14, out cloakState, sizeof(int));
+                if (cloakHr < 0 || cloakState != 0)
+                    throw new InvalidOperationException(
+                        "Settings remained DWM-cloaked after the first-frame/fallback reveal. " +
+                        "HRESULT=0x" + cloakHr.ToString("X8") + "; cloaked=" + cloakState);
+                if (captionButtonsTransparent() == 0)
+                    throw new InvalidOperationException(
+                        "Caption-button backgrounds were not transparent in the selected dark theme.");
+                settingsWindowSummary = "popupAndSettingsUseSameMonitor=true; DPI=" + dpi +
+                    "; centeredOnWorkArea=true; ownerHiddenAtReveal=true; cloakCleared=true; captionTransparent=dark";
                 stage = "verify DPI-aware minimum client size";
                 IntPtr minMaxBuffer = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(MinMaxInfo)));
                 MinMaxInfo minMax;
@@ -268,7 +392,6 @@ public static class OpenShazamSettingsHostSmoke
                 {
                     Marshal.FreeHGlobal(minMaxBuffer);
                 }
-                uint dpi = GetDpiForWindow(settingsWindow);
                 if (dpi < 96) dpi = 96;
                 int minimumClientWidth = (int)Math.Ceiling(690.0 * dpi / 96.0);
                 int minimumClientHeight = (int)Math.Ceiling(320.0 * dpi / 96.0);
@@ -453,8 +576,8 @@ public static class OpenShazamSettingsHostSmoke
                         startupStatusValueFound = true;
                         startupStatusValue = descendants[i];
                     }
-                    if ((name == "Start Shazam every time Windows starts" ||
-                        name == "Windows\u3092\u8D77\u52D5\u3059\u308B\u305F\u3073\u306BShazam\u30A2\u30D7\u30EA\u3082\u8D77\u52D5") &&
+                    if ((name == "Start OpenShazam every time Windows starts" ||
+                        name == "Windows\u3092\u8D77\u52D5\u3059\u308B\u305F\u3073\u306BOpenShazam\u3092\u8D77\u52D5") &&
                         descendants[i].Current.ControlType == ControlType.Text)
                         startupDescription = descendants[i];
                     if (descendants[i].Current.ControlType == ControlType.ComboBox)
@@ -721,7 +844,118 @@ public static class OpenShazamSettingsHostSmoke
                     throw new InvalidOperationException(
                         "The explicitly selected dark theme did not render a predominantly dark WinUI surface. " +
                         pixelSummary);
+
+                stage = "verify Settings History displays every supplied row";
+                SettingsHistoryDiagnostics historyDiagnostics;
+                getHistoryDiagnostics(out historyDiagnostics);
+                if (historyDiagnostics.SelectedPage != 0 || historyDiagnostics.HistoryVisible != 0)
+                    throw new InvalidOperationException(
+                        "The gear must open the Settings destination. " +
+                        "page=" + historyDiagnostics.SelectedPage +
+                        "; historyVisible=" + historyDiagnostics.HistoryVisible);
+                AutomationElement historyNavigation = hostRoot.FindFirst(
+                    TreeScope.Descendants,
+                    new AndCondition(
+                        new PropertyCondition(AutomationElement.NameProperty, "History"),
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem)));
+                if (historyNavigation == null)
+                    throw new InvalidOperationException(
+                        "The History navigation item was not exposed to UI Automation.");
+                var historySelection = (SelectionItemPattern)historyNavigation.GetCurrentPattern(
+                    SelectionItemPattern.Pattern);
+                historySelection.Select();
+                var historyPageDeadline = DateTime.UtcNow.AddMilliseconds(500);
+                while (DateTime.UtcNow < historyPageDeadline)
+                {
+                    Message historyMessage;
+                    while (PeekMessageW(out historyMessage, IntPtr.Zero, 0, 0, 1))
+                    {
+                        TranslateMessage(ref historyMessage);
+                        DispatchMessageW(ref historyMessage);
+                    }
+                    Thread.Sleep(10);
+                }
+                getHistoryDiagnostics(out historyDiagnostics);
+                if (historyDiagnostics.SnapshotCount.ToUInt64() != (ulong)settingsHistoryCount ||
+                    historyDiagnostics.RenderedCount.ToUInt64() != (ulong)settingsHistoryCount ||
+                    historyDiagnostics.SelectedPage != 1 ||
+                    historyDiagnostics.HistoryVisible != 1 ||
+                    historyDiagnostics.RefreshError != 0 ||
+                    historyDiagnostics.HistoryViewerWidth <= 0.0 ||
+                    historyDiagnostics.HistoryViewerHeight <= 0.0 ||
+                    historyDiagnostics.HistoryItemsWidth <= 0.0 ||
+                    historyDiagnostics.HistoryItemsHeight <= historyDiagnostics.HistoryViewerHeight)
+                    throw new InvalidOperationException(
+                        "The Settings History page should materialize every supplied row in its scrollable viewport. " +
+                        "expected=" + settingsHistoryCount +
+                        "; snapshot=" + historyDiagnostics.SnapshotCount +
+                        "; rendered=" + historyDiagnostics.RenderedCount +
+                        "; page=" + historyDiagnostics.SelectedPage +
+                        "; visible=" + historyDiagnostics.HistoryVisible +
+                        "; refreshError=0x" + historyDiagnostics.RefreshError.ToString("X8") +
+                        "; viewport=" + historyDiagnostics.HistoryViewerWidth + "x" +
+                            historyDiagnostics.HistoryViewerHeight +
+                        "; content=" + historyDiagnostics.HistoryItemsWidth + "x" +
+                            historyDiagnostics.HistoryItemsHeight);
+                historySummary = "settingsHistoryRows=" + historyDiagnostics.RenderedCount +
+                    "; historyContentHeight=" + historyDiagnostics.HistoryItemsHeight +
+                    "; popupLimit=40";
+
+                stage = "verify visible re-show returns to Settings and preserves maximized state";
+                ShowWindow(settingsWindow, 3); // SW_SHOWMAXIMIZED
+                var maximizeDeadline = DateTime.UtcNow.AddMilliseconds(250);
+                while (DateTime.UtcNow < maximizeDeadline)
+                {
+                    Message maximizeMessage;
+                    while (PeekMessageW(out maximizeMessage, IntPtr.Zero, 0, 0, 1))
+                    {
+                        TranslateMessage(ref maximizeMessage);
+                        DispatchMessageW(ref maximizeMessage);
+                    }
+                    Thread.Sleep(10);
+                }
+                if (!IsZoomed(settingsWindow))
+                    throw new InvalidOperationException("Settings did not enter maximized state.");
+                hr = show(owner, 1, 0x03, 0x53, 2, "0.1.1"); // Light theme.
+                if (hr < 0 || captionButtonsTransparent() == 0 || !IsZoomed(settingsWindow))
+                    throw new InvalidOperationException(
+                        "A visible re-show should keep Settings maximized and caption buttons transparent in Light. " +
+                        "HRESULT=0x" + hr.ToString("X8"));
+                getHistoryDiagnostics(out historyDiagnostics);
+                if (historyDiagnostics.SelectedPage != 0 || historyDiagnostics.HistoryVisible != 0)
+                    throw new InvalidOperationException(
+                        "The gear should return a visible Settings host to the Settings page.");
+                settingsWindowSummary += "; captionTransparent=light; visibleReshowMaximized=true; page=Settings";
+
+                stage = "verify close and reopen preserves maximized state and Settings page";
+                SendMessage(settingsWindow, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+                ShowWindow(owner, 5); // SW_SHOW
+                hr = show(owner, 2, 0x03, 0x53, 2, "0.1.1"); // Dark theme.
+                if (hr < 0)
+                    throw new InvalidOperationException("Could not reopen Settings: 0x" + hr.ToString("X8"));
+                var reopenDeadline = DateTime.UtcNow.AddMilliseconds(1500);
+                while (DateTime.UtcNow < reopenDeadline)
+                {
+                    Message reopenMessage;
+                    while (PeekMessageW(out reopenMessage, IntPtr.Zero, 0, 0, 1))
+                    {
+                        TranslateMessage(ref reopenMessage);
+                        DispatchMessageW(ref reopenMessage);
+                    }
+                    Thread.Sleep(10);
+                }
+                if (!IsWindowVisible(settingsWindow) || IsWindowVisible(owner) || !IsZoomed(settingsWindow))
+                    throw new InvalidOperationException(
+                        "Close/reopen should restore maximization and hide the popup at reveal.");
+                getHistoryDiagnostics(out historyDiagnostics);
+                if (historyDiagnostics.SelectedPage != 0 || historyDiagnostics.HistoryVisible != 0 ||
+                    captionButtonsTransparent() == 0)
+                    throw new InvalidOperationException(
+                        "Reopened Settings should select Settings and retain transparent caption buttons.");
+                settingsWindowSummary += "; closeReopenMaximized=true; page=Settings; cloakFallbackOrRenderCleared=true";
+
                 stage = "verify closing Settings restores owner activation";
+                ShowWindow(owner, 5); // Make the owner a valid activation target.
                 SendMessage(settingsWindow, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
                 if (IsWindowVisible(settingsWindow))
                     throw new InvalidOperationException("Settings remained visible after WM_CLOSE.");
@@ -765,6 +999,7 @@ public static class OpenShazamSettingsHostSmoke
         if (desktop != IntPtr.Zero) CloseDesktop(desktop);
         return error ?? "Composition + WinUI Settings host initialized and shut down successfully; " +
             minimumSizeSummary + "; " + dpiChangeSummary + "; " + alignmentSummary + "; " + appearanceDropdownSummary +
+            "; " + historySummary + "; " + settingsWindowSummary +
             "; " + pixelSummary + "; " + closeActivationSummary;
     }
 

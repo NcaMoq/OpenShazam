@@ -2,10 +2,10 @@
 
 use super::{
     bgra_buffer_layout, composition_button_pixel_snap_offset, composition_pixel_size,
-    composition_scale_for_dpi, copy_panel_pixels_into, d2d_color, history_composition_offset,
-    overlay_surface_error, rect, HistoryCompositionKey, HistoryMutationEvent,
-    HistoryMutationTransition, LayeredSurface, CONTENT_WIDTH, HISTORY_HEIGHT,
-    HISTORY_INSERT_TRANSITION, HISTORY_ROW_PITCH, TOP_HEIGHT,
+    composition_scale_for_dpi, composition_texture_upload::upload_bgra, copy_panel_pixels_into,
+    history_composition_offset, overlay_surface_error, HistoryCompositionKey, HistoryMutationEvent,
+    HistoryMutationTransition, CONTENT_WIDTH, HISTORY_HEIGHT, HISTORY_INSERT_TRANSITION,
+    HISTORY_ROW_PITCH, TOP_HEIGHT,
 };
 use std::time::Instant;
 use windows::{
@@ -13,15 +13,7 @@ use windows::{
     Foundation::TimeSpan,
     Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat},
     Win32::{
-        Foundation::{POINT, SIZE},
-        Graphics::{
-            Direct2D::{
-                Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U},
-                ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE,
-                D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            },
-            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-        },
+        Foundation::SIZE, Graphics::Direct2D::Common::D2D_SIZE_U,
         System::WinRT::Composition::ICompositionDrawingSurfaceInterop,
     },
     UI::Composition::{
@@ -31,10 +23,10 @@ use windows::{
     },
 };
 
-use windows_numerics::{Matrix3x2, Vector2, Vector3};
+use windows_numerics::{Vector2, Vector3};
 // Hold the old list and the new first row in one premultiplied surface. The
 // compositor moves that cached image for the 250 ms insert, avoiding repeated
-// full layered-window D2D redraws on the UI timer.
+// full-window D2D redraws on the UI timer.
 pub(super) struct CompositionHistoryOverlay {
     _graphics_device: CompositionGraphicsDevice,
     _surface: CompositionDrawingSurface,
@@ -42,7 +34,6 @@ pub(super) struct CompositionHistoryOverlay {
     _brush: CompositionSurfaceBrush,
     pub(super) viewport: ContainerVisual,
     group: ContainerVisual,
-    bitmap: Option<ID2D1Bitmap1>,
     pub(super) size: D2D_SIZE_U,
     dpi: u32,
     pub(super) pixels: Vec<u8>,
@@ -114,7 +105,6 @@ impl CompositionHistoryOverlay {
             _brush: brush,
             viewport,
             group,
-            bitmap: None,
             size,
             dpi,
             pixels: Vec::new(),
@@ -161,7 +151,6 @@ impl CompositionHistoryOverlay {
         .map_err(|error| overlay_surface_error("History.Resize", error))?;
         self.size = new_size;
         self.dpi = dpi;
-        self.bitmap = None;
         if !self.pixels.is_empty() {
             let resized =
                 resize_bgra_nearest(&self.pixels, old_size, new_size).ok_or_else(|| {
@@ -181,8 +170,8 @@ impl CompositionHistoryOverlay {
     /// # Safety
     /// Must run on the UI STA that owns this overlay's drawing surface.
     unsafe fn upload_pixels(&mut self, pixels: &[u8]) -> windows::core::Result<()> {
-        let (row_stride, expected_len) = bgra_buffer_layout(self.size.width, self.size.height)
-            .ok_or_else(|| {
+        let (_, expected_len) =
+            bgra_buffer_layout(self.size.width, self.size.height).ok_or_else(|| {
                 Error::new(
                     windows::core::HRESULT(0x8007_0057u32 as i32),
                     "Composition history surface dimensions are invalid or too large",
@@ -207,98 +196,31 @@ impl CompositionHistoryOverlay {
             })?;
         self.scratch.clear();
         self.scratch.extend_from_slice(pixels);
-        let mut offset = POINT::default();
-        // SAFETY: The surface is owned by this overlay and all drawing is
-        // serialized on its creating UI STA; `offset` remains live for the call.
-        let context = unsafe {
-            self.interop
-                .BeginDraw::<ID2D1DeviceContext>(None, &mut offset)
+        // SAFETY: Scratch owns an exact validated BGRA buffer for this surface;
+        // the uploader handles BeginDraw/EndDraw and the surface atlas offset.
+        unsafe {
+            upload_bgra(
+                &self.interop,
+                &self.scratch,
+                self.size.width,
+                self.size.height,
+                "History.Upload",
+            )?;
         }
-        .map_err(|error| overlay_surface_error("History.BeginDraw", error))?;
-        let draw_result = (|| -> windows::core::Result<()> {
-            // SAFETY: `context` is live for this BeginDraw/EndDraw pair. The
-            // validated, owned scratch buffer is large enough for the exact
-            // dimensions and stride passed to Direct2D below.
-            unsafe {
-                context.SetDpi(96.0, 96.0);
-                context.SetTransform(&Matrix3x2 {
-                    M11: 1.0,
-                    M22: 1.0,
-                    M31: offset.x as f32,
-                    M32: offset.y as f32,
-                    ..Default::default()
-                });
-            }
-            let bitmap = if let Some(bitmap) = self.bitmap.as_ref() {
-                bitmap.clone()
-            } else {
-                let properties = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                    colorContext: std::mem::ManuallyDrop::new(None),
-                };
-                // SAFETY: `scratch` is owned and its length was checked against
-                // the bitmap dimensions; `row_stride` is the validated BGRA stride.
-                let bitmap = unsafe {
-                    context.CreateBitmap(
-                        self.size,
-                        Some(self.scratch.as_ptr().cast()),
-                        row_stride,
-                        &properties,
-                    )
-                }
-                .map_err(|error| overlay_surface_error("History.CreateBitmap", error))?;
-                self.bitmap = Some(bitmap.clone());
-                bitmap
-            };
-            if self.bitmap.is_some() && self.pixels.len() == expected_len {
-                // SAFETY: The scratch buffer remains stable and covers the
-                // complete destination bitmap at the validated row stride.
-                unsafe { bitmap.CopyFromMemory(None, self.scratch.as_ptr().cast(), row_stride) }
-                    .map_err(|error| overlay_surface_error("History.CopyFromMemory", error))?;
-            }
-            // SAFETY: The context is valid for the active draw session and
-            // the borrowed color/bounds live through their synchronous calls.
-            unsafe { context.Clear(Some(&d2d_color(0, 0, 0, 0.0))) };
-            let destination = rect(0.0, 0.0, self.size.width as f32, self.size.height as f32);
-            // SAFETY: The bitmap belongs to this draw context and all geometry
-            // and resources remain alive for the synchronous draw call.
-            unsafe {
-                context.DrawBitmap(
-                    &bitmap,
-                    Some(&destination),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                    None,
-                    None,
-                )
-            };
-            Ok(())
-        })();
-        // SAFETY: Every successful BeginDraw is paired with EndDraw, including
-        // when the drawing closure returns an error.
-        let end_result = unsafe { self.interop.EndDraw() };
-        draw_result?;
-        end_result.map_err(|error| overlay_surface_error("History.EndDraw", error))?;
         std::mem::swap(&mut self.pixels, &mut self.scratch);
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     /// # Safety
-    /// Must run on the UI STA that owns this overlay and `previous_frame`'s
-    /// drawing resources. Pixel buffers are dimension-checked before upload.
+    /// Must run on the UI STA that owns this overlay. Pixel buffers are
+    /// dimension-checked before upload.
     pub(super) unsafe fn capture_and_animate(
         &mut self,
         compositor: &Compositor,
-        previous_frame: &LayeredSurface,
+        previous_pixels: &[u8],
+        previous_size: D2D_SIZE_U,
         row_pixels: &[u8],
-        history_top: f32,
         body_top: f32,
         dpi: u32,
         transition: HistoryMutationTransition,
@@ -339,7 +261,6 @@ impl CompositionHistoryOverlay {
             ));
         }
         let mut previous = Vec::new();
-        let previous_bytes = previous_frame.pixel_bytes();
         let initial_insert = matches!(
             transition.event,
             HistoryMutationEvent::Insert {
@@ -349,10 +270,10 @@ impl CompositionHistoryOverlay {
         );
         if !initial_insert {
             copy_panel_pixels_into(
-                previous_bytes,
-                previous_frame.size.width,
-                previous_frame.size.height,
-                (history_top * self.dpi as f32 / 96.0).round() as i32,
+                previous_pixels,
+                previous_size.width,
+                previous_size.height,
+                0,
                 self.size.width,
                 previous_height,
                 &mut previous,

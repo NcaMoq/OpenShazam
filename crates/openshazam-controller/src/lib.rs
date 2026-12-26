@@ -124,10 +124,11 @@ pub enum RecognitionCommand {
     Shutdown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecognitionErrorKind {
     Capture,
     Transport,
+    Offline,
     Signature,
     Configuration,
     Internal,
@@ -2237,13 +2238,43 @@ mod tests {
         let backend = MockBackend::default();
         let emitters = Arc::clone(&backend.session_events);
         let controller = ApplicationController::spawn(backend, 8, 8).unwrap();
-        let auto = controller
+        let auto_start = controller
             .commands
             .start_auto(RecognitionContext::Background)
-            .unwrap()
-            .session_id;
+            .unwrap();
+        let auto = auto_start.session_id;
         next_event(&controller);
+        wait_for_command_status(&controller, auto_start.command_id, |status| {
+            *status == CommandStatus::Running
+        });
         let emitter = session_emitter(&emitters, auto);
+        emitter
+            .emit(
+                Some(auto),
+                Some(RecognitionMode::Auto),
+                RecognitionEventKind::RecognitionError {
+                    kind: RecognitionErrorKind::Offline,
+                    message: "HTTPS request failed".into(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            next_event(&controller).kind,
+            RecognitionEventKind::RecognitionError {
+                kind: RecognitionErrorKind::Offline,
+                ..
+            }
+        ));
+        assert_eq!(
+            controller
+                .events
+                .snapshot()
+                .active_session
+                .as_ref()
+                .unwrap()
+                .phase,
+            SessionPhase::Running
+        );
         emitter
             .emit(
                 Some(auto),

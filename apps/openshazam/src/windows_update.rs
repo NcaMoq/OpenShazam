@@ -12,7 +12,7 @@ use std::{
         io::{FromRawHandle, RawHandle},
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::Mutex,
     thread,
@@ -23,7 +23,8 @@ use openshazam_update::{
     embedded_public_key, verify_installer_reader, verify_signed_manifest, UpdateManifest,
     LATEST_MANIFEST_URL, LATEST_SIGNATURE_URL,
 };
-use std::os::windows::process::CommandExt;
+#[cfg(test)]
+use std::process::Stdio;
 use windows::{
     core::PCWSTR,
     Win32::{
@@ -41,14 +42,19 @@ use windows::{
     },
 };
 
+#[cfg(test)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PENDING_UPDATE_BYTES: u64 = 256;
+#[cfg(test)]
 const MAX_HTTPS_CLIENT_OUTPUT_BYTES: usize = 8 * 1024;
+#[cfg(test)]
 const DOWNLOAD_URL_TRAILER: &[u8] = b"\nOPEN_SHAZAM_EFFECTIVE_URL:";
+#[cfg(test)]
 const DOWNLOAD_REDIRECT_URL_TRAILER: &[u8] = b"\nOPEN_SHAZAM_REDIRECT_URL:";
+#[cfg(test)]
 const DOWNLOAD_HTTP_STATUS_TRAILER: &[u8] = b"\nOPEN_SHAZAM_HTTP_STATUS:";
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const MAX_REDIRECTS: usize = 5;
@@ -829,7 +835,7 @@ fn is_at_least_age(modified: Option<SystemTime>, now: SystemTime, minimum_age: D
 }
 
 fn is_versioned_installer_name(name: &str) -> bool {
-    name.strip_prefix("Shazam-Setup-")
+    name.strip_prefix("OpenShazam-Setup-")
         .and_then(|name| name.strip_suffix("-x64.exe"))
         .is_some_and(|version| parse_stable_version(version).is_some())
 }
@@ -927,11 +933,6 @@ fn download_to_path_once(
             "The update download was cancelled.",
         ));
     }
-    let curl_program = shazam_http_lab::system_curl_program().map_err(|error| {
-        DownloadAttemptError::permanent(format!(
-            "Could not locate the Windows HTTPS client: {error}"
-        ))
-    })?;
     let mut request_url = url.to_owned();
     let mut redirects_followed = 0;
     loop {
@@ -946,60 +947,48 @@ fn download_to_path_once(
             ));
         }
 
-        let mut command = Command::new(&curl_program);
-        command
-            .arg("--disable")
-            .arg("--fail")
-            .arg("--silent")
-            .arg("--show-error")
-            // Do not let curl follow a server-controlled redirect. The target
-            // is validated below before it can become the next request URL.
-            .arg("--proto")
-            .arg("=https")
-            .arg("--connect-timeout")
-            .arg("10")
-            .arg("--max-time")
-            .arg("600")
-            .arg("--max-filesize")
-            .arg(max_bytes.to_string())
-            .arg("--output")
-            .arg("-")
-            .arg("--write-out")
-            .arg(
-                "\nOPEN_SHAZAM_EFFECTIVE_URL:%{url_effective}\nOPEN_SHAZAM_REDIRECT_URL:%{redirect_url}\nOPEN_SHAZAM_HTTP_STATUS:%{http_code}\n",
-            )
-            .arg(&request_url)
-            .creation_flags(CREATE_NO_WINDOW);
-        let output = run_download_command_cancellable(command, cancelled, path, max_bytes)
-            .map_err(DownloadAttemptError::permanent)?;
+        let mut downloaded_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)
+            .map_err(|error| {
+                DownloadAttemptError::permanent(format!(
+                    "Could not create the update download file: {error}"
+                ))
+            })?;
+        let response = shazam_http_lab::download_https_to_writer(
+            &request_url,
+            &mut downloaded_file,
+            max_bytes,
+            Duration::from_secs(600),
+            cancelled,
+        )
+        .map_err(|error| {
+            if cancelled.load(Ordering::Acquire) {
+                DownloadAttemptError::permanent("The update download was cancelled.")
+            } else {
+                update_transport_attempt_error(error)
+            }
+        })?;
+        drop(downloaded_file);
 
-        if !is_allowed_github_release_url(output.effective_url.trim()) {
-            return Err(DownloadAttemptError::permanent(
-                "The update server redirected to an untrusted host.",
-            ));
-        }
-        if is_transient_http_status(output.http_status) {
+        if is_transient_http_status(response.status) {
             return Err(DownloadAttemptError {
                 message: format!(
                     "The update server temporarily returned HTTP {}.",
-                    output.http_status
+                    response.status
                 ),
                 retryable: true,
             });
         }
-        if !output.status.success() {
-            return Err(failed_download_attempt(
-                output.status.code(),
-                output.http_status,
-            ));
-        }
 
-        if (300..400).contains(&output.http_status) {
+        if (300..400).contains(&response.status) {
             let Some(target) = validate_redirect_target(
-                output.http_status,
-                &output.redirect_url,
+                response.status,
+                response.location.as_deref().unwrap_or_default(),
                 redirects_followed,
-                output.size_bytes,
+                response.bytes_written,
             )?
             else {
                 return Err(DownloadAttemptError::permanent(
@@ -1012,7 +1001,12 @@ fn download_to_path_once(
             continue;
         }
 
-        if !(200..300).contains(&output.http_status) || !output.redirect_url.is_empty() {
+        if !(200..300).contains(&response.status)
+            || response
+                .location
+                .as_deref()
+                .is_some_and(|location| !location.is_empty())
+        {
             return Err(DownloadAttemptError::permanent(
                 "The update server returned an unexpected HTTP response.",
             ));
@@ -1027,7 +1021,7 @@ fn download_to_path_once(
                 ))
             })?
             .len();
-        if length == 0 || length > max_bytes || length != output.size_bytes {
+        if length == 0 || length > max_bytes || length != response.bytes_written {
             drop(downloaded_file);
             return Err(DownloadAttemptError::permanent(
                 "Downloaded update data has an invalid length.",
@@ -1081,12 +1075,31 @@ impl DownloadAttemptError {
     }
 }
 
+#[cfg(test)]
 fn failed_download_attempt(exit_code: Option<i32>, http_status: u16) -> DownloadAttemptError {
     DownloadAttemptError {
         // HTTPS client diagnostics can contain signed redirect URLs. Keep the
         // user-facing error limited to the numeric HTTP status.
         message: format!("Update download failed with HTTP {http_status}."),
         retryable: is_transient_download_failure(exit_code, http_status),
+    }
+}
+
+fn update_transport_attempt_error(error: shazam_http_lab::Error) -> DownloadAttemptError {
+    match error {
+        shazam_http_lab::Error::Offline(_) | shazam_http_lab::Error::NetworkFailure(_) => {
+            DownloadAttemptError {
+                message: "The update server could not be reached.".to_owned(),
+                retryable: true,
+            }
+        }
+        shazam_http_lab::Error::Transport(message) if message == "HTTPS request was cancelled" => {
+            DownloadAttemptError::permanent("The update download was cancelled.")
+        }
+        shazam_http_lab::Error::Transport(_) => {
+            DownloadAttemptError::permanent("Could not complete the secure update download.")
+        }
+        _ => DownloadAttemptError::permanent("The update server returned an invalid response."),
     }
 }
 
@@ -1125,6 +1138,7 @@ fn wait_for_download_retry(cancelled: &AtomicBool, delay: Duration) -> bool {
     !cancelled.load(Ordering::Acquire)
 }
 
+#[cfg(test)]
 fn is_transient_download_failure(exit_code: Option<i32>, http_status: u16) -> bool {
     is_transient_http_status(http_status)
         || matches!(exit_code, Some(5 | 6 | 7 | 18 | 28 | 52 | 55 | 56 | 92))
@@ -1135,6 +1149,7 @@ fn is_transient_http_status(status: u16) -> bool {
 }
 
 #[derive(Debug)]
+#[cfg(test)]
 struct DownloadFileOutput {
     effective_url: String,
     redirect_url: String,
@@ -1143,6 +1158,8 @@ struct DownloadFileOutput {
 }
 
 #[derive(Debug)]
+#[cfg(test)]
+#[allow(dead_code)]
 struct DownloadCommandOutput {
     status: std::process::ExitStatus,
     effective_url: String,
@@ -1152,6 +1169,7 @@ struct DownloadCommandOutput {
 }
 
 #[allow(dead_code)]
+#[cfg(test)]
 #[derive(Debug)]
 enum DownloadCommandTiming {
     ChildSpawn(Duration),
@@ -1162,6 +1180,7 @@ enum DownloadCommandTiming {
     StderrThreadJoin(Duration),
 }
 
+#[cfg(test)]
 type DownloadCommandTimingSender = std::sync::mpsc::Sender<DownloadCommandTiming>;
 
 #[cfg(test)]
@@ -1173,6 +1192,7 @@ fn read_limited_download(
     read_limited_download_timed(reader, path, max_bytes, None, None)
 }
 
+#[cfg(test)]
 fn read_limited_download_timed(
     reader: impl Read,
     path: &Path,
@@ -1198,6 +1218,7 @@ fn read_limited_download_into(
     read_limited_download_into_timed(reader, file, max_bytes, None, None)
 }
 
+#[cfg(test)]
 fn read_limited_download_into_timed(
     mut reader: impl Read,
     file: &mut impl Write,
@@ -1303,6 +1324,7 @@ fn read_limited_download_into_timed(
     })
 }
 
+#[cfg(test)]
 fn run_download_command_cancellable(
     command: Command,
     cancelled: &AtomicBool,
@@ -1312,6 +1334,7 @@ fn run_download_command_cancellable(
     run_download_command_cancellable_timed(command, cancelled, path, max_bytes, None)
 }
 
+#[cfg(test)]
 fn run_download_command_cancellable_timed(
     mut command: Command,
     cancelled: &AtomicBool,
@@ -1449,6 +1472,7 @@ fn run_download_command_cancellable_timed(
     })
 }
 
+#[cfg(test)]
 fn record_download_timing(
     timing: &Option<DownloadCommandTimingSender>,
     measurement: DownloadCommandTiming,
@@ -1458,6 +1482,7 @@ fn record_download_timing(
     }
 }
 
+#[cfg(test)]
 fn terminate_download_child(
     child: &mut std::process::Child,
     timing: &Option<DownloadCommandTimingSender>,
@@ -1481,6 +1506,7 @@ fn terminate_download_child(
     }
 }
 
+#[cfg(test)]
 fn join_stderr_reader(
     reader: thread::JoinHandle<std::io::Result<bool>>,
     timing: &Option<DownloadCommandTimingSender>,
@@ -1497,6 +1523,7 @@ fn join_stderr_reader(
     result
 }
 
+#[cfg(test)]
 fn join_stdout_reader(
     reader: thread::JoinHandle<Result<DownloadFileOutput, String>>,
     timing: &Option<DownloadCommandTimingSender>,
@@ -1513,6 +1540,7 @@ fn join_stdout_reader(
     result
 }
 
+#[cfg(test)]
 fn drain_bounded_output(mut reader: impl Read, limit: usize) -> std::io::Result<bool> {
     let mut buffer = [0_u8; 1024];
     let mut total_bytes = 0_usize;
@@ -1678,6 +1706,96 @@ mod tests {
         thread,
         time::{Duration, SystemTime},
     };
+
+    #[test]
+    #[ignore = "requires live access to GitHub Releases"]
+    fn live_signed_update_metadata_downloads_through_winhttp() {
+        let cancelled = AtomicBool::new(false);
+        let manifest_bytes = download_live_github_release_resource(
+            super::LATEST_MANIFEST_URL,
+            super::MAX_MANIFEST_BYTES,
+            &cancelled,
+        )
+        .unwrap();
+        let signature_bytes = download_live_github_release_resource(
+            super::LATEST_SIGNATURE_URL,
+            super::MAX_SIGNATURE_BYTES,
+            &cancelled,
+        )
+        .unwrap();
+        let signature = String::from_utf8(signature_bytes).unwrap();
+        let key = super::embedded_public_key().unwrap();
+        let manifest = super::verify_signed_manifest(&manifest_bytes, &signature, &key).unwrap();
+        assert_eq!(manifest.repository, "NcaMoq/OpenShazam");
+        assert_eq!(manifest.architecture, "x64");
+    }
+
+    #[cfg(windows)]
+    fn download_live_github_release_resource(
+        initial_url: &str,
+        maximum_bytes: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
+        let mut current_url = initial_url.to_owned();
+        for redirects_followed in 0..=super::MAX_REDIRECTS {
+            let mut bytes = Vec::new();
+            let response = shazam_http_lab::download_https_to_writer(
+                &current_url,
+                &mut bytes,
+                maximum_bytes,
+                Duration::from_secs(30),
+                cancelled,
+            )
+            .map_err(|_| "live update metadata request failed".to_owned())?;
+            if (300..400).contains(&response.status) {
+                current_url = super::validate_redirect_target(
+                    response.status,
+                    response.location.as_deref().unwrap_or_default(),
+                    redirects_followed,
+                    response.bytes_written,
+                )
+                .map_err(|error| error.message)?
+                .ok_or_else(|| "live update server returned an invalid redirect".to_owned())?
+                .to_owned();
+                continue;
+            }
+            if response.status != 200 || response.bytes_written != bytes.len() as u64 {
+                return Err("live update server returned an unexpected response".to_owned());
+            }
+            return Ok(bytes);
+        }
+        Err("live update server exceeded the redirect limit".to_owned())
+    }
+
+    #[test]
+    fn native_https_transport_errors_are_classified_without_disclosing_details() {
+        let offline = super::update_transport_attempt_error(shazam_http_lab::Error::Offline(
+            "private host detail".to_owned(),
+        ));
+        assert!(offline.retryable);
+        assert_eq!(offline.message, "The update server could not be reached.");
+
+        let transient = super::update_transport_attempt_error(
+            shazam_http_lab::Error::NetworkFailure("private response detail".to_owned()),
+        );
+        assert!(transient.retryable);
+        assert_eq!(transient.message, "The update server could not be reached.");
+
+        let cancelled = super::update_transport_attempt_error(shazam_http_lab::Error::Transport(
+            "HTTPS request was cancelled".to_owned(),
+        ));
+        assert!(!cancelled.retryable);
+        assert_eq!(cancelled.message, "The update download was cancelled.");
+
+        let invalid = super::update_transport_attempt_error(shazam_http_lab::Error::BadResponse(
+            "signed URL detail".to_owned(),
+        ));
+        assert!(!invalid.retryable);
+        assert_eq!(
+            invalid.message,
+            "The update server returned an invalid response."
+        );
+    }
 
     struct StorageFullWriter {
         file: File,
@@ -2110,14 +2228,14 @@ mod tests {
             worker_cancelled.store(true, Ordering::Release);
         });
         let started = std::time::Instant::now();
-        let mut command = Command::new("powershell.exe");
-        command.args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Start-Sleep -Seconds 30",
-        ]);
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "windows_update::tests::cancellable_update_command_child",
+                "--nocapture",
+            ])
+            .env("OPEN_SHAZAM_TEST_CANCELLABLE_COMMAND_CHILD", "1");
         command.creation_flags(CREATE_NO_WINDOW);
 
         let error = run_download_command_cancellable(command, &cancelled, &path, 1024).unwrap_err();
@@ -2127,6 +2245,13 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(fs::metadata(&path).unwrap().len(), 0);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancellable_update_command_child() {
+        if std::env::var_os("OPEN_SHAZAM_TEST_CANCELLABLE_COMMAND_CHILD").is_some() {
+            thread::sleep(Duration::from_secs(30));
+        }
     }
 
     #[test]
@@ -2166,7 +2291,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let path = root.join("installer.exe");
         let body = b"verified installer bytes";
-        let url = "https://github.com/NcaMoq/OpenShazam/releases/download/v0.1.2/Shazam-Setup-0.1.2-x64.exe";
+        let url = "https://github.com/NcaMoq/OpenShazam/releases/download/v0.1.2/OpenShazam-Setup-0.1.2-x64.exe";
         let mut response = body.to_vec();
         response.extend_from_slice(DOWNLOAD_URL_TRAILER);
         response.extend_from_slice(url.as_bytes());
@@ -2417,8 +2542,8 @@ mod tests {
         fs::create_dir(&incomplete_download).unwrap();
         let unrelated_download = directory.join("download-archive");
         fs::create_dir(&unrelated_download).unwrap();
-        let downloaded_installer = completed_download.join("Shazam-Setup-0.1.2-x64.exe");
-        let unrelated_installer = unrelated_download.join("Shazam-Setup-0.1.2-x64.exe");
+        let downloaded_installer = completed_download.join("OpenShazam-Setup-0.1.2-x64.exe");
+        let unrelated_installer = unrelated_download.join("OpenShazam-Setup-0.1.2-x64.exe");
         let unrelated = directory.join("notes.txt");
         write_old_file(&stale_temp);
         File::create(&fresh_temp).unwrap();
@@ -2457,7 +2582,7 @@ mod tests {
         fs::create_dir(&directory).unwrap();
         let download_directory = directory.join("download-123-456-789");
         fs::create_dir(&download_directory).unwrap();
-        let installer = download_directory.join("Shazam-Setup-0.1.2-x64.exe");
+        let installer = download_directory.join("OpenShazam-Setup-0.1.2-x64.exe");
         write_old_file(&installer);
 
         let running_installer = OpenOptions::new()
@@ -2518,7 +2643,7 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let directory = fs::canonicalize(&directory).unwrap();
         let replacement_directory = directory.with_file_name("Updates-replacement");
-        let installer = directory.join("Shazam-Setup-0.1.2-x64.exe");
+        let installer = directory.join("OpenShazam-Setup-0.1.2-x64.exe");
         let replacement_installer = directory.join("replacement.exe");
         File::create(&installer).unwrap();
 
@@ -2560,7 +2685,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&root).unwrap();
-        let installer = root.join("Shazam-Setup-0.1.2-x64.exe");
+        let installer = root.join("OpenShazam-Setup-0.1.2-x64.exe");
         let replacement = root.join("replacement.exe");
         fs::write(&installer, b"verified installer bytes").unwrap();
 
@@ -2590,18 +2715,20 @@ mod tests {
         let directory = fs::canonicalize(&directory).unwrap();
         let download_directory = directory.join("download-123-456-789");
         fs::create_dir_all(&download_directory).unwrap();
-        let installer = download_directory.join("Shazam-Setup-0.1.2-x64.exe");
+        let installer = download_directory.join("OpenShazam-Setup-0.1.2-x64.exe");
         let unrelated = download_directory.join("notes.txt");
         File::create(&installer).unwrap();
         File::create(&unrelated).unwrap();
 
-        remove_staged_installer_at(&directory, &installer, "Shazam-Setup-0.1.2-x64.exe").unwrap();
+        remove_staged_installer_at(&directory, &installer, "OpenShazam-Setup-0.1.2-x64.exe")
+            .unwrap();
 
         assert!(!installer.exists());
         assert!(unrelated.exists());
         assert!(download_directory.is_dir());
         fs::remove_file(&unrelated).unwrap();
-        remove_staged_installer_at(&directory, &installer, "Shazam-Setup-0.1.2-x64.exe").unwrap();
+        remove_staged_installer_at(&directory, &installer, "OpenShazam-Setup-0.1.2-x64.exe")
+            .unwrap();
         assert!(!download_directory.exists());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -2620,13 +2747,15 @@ mod tests {
         let outside_directory = root.join("outside");
         fs::create_dir_all(&directory).unwrap();
         fs::create_dir(&outside_directory).unwrap();
-        let installer = outside_directory.join("Shazam-Setup-0.1.2-x64.exe");
+        let installer = outside_directory.join("OpenShazam-Setup-0.1.2-x64.exe");
         File::create(&installer).unwrap();
 
-        assert!(
-            remove_staged_installer_at(&directory, &installer, "Shazam-Setup-0.1.2-x64.exe")
-                .is_err()
-        );
+        assert!(remove_staged_installer_at(
+            &directory,
+            &installer,
+            "OpenShazam-Setup-0.1.2-x64.exe"
+        )
+        .is_err());
         assert!(installer.exists());
         assert!(is_download_directory_name("download-123-456-789"));
         assert!(!is_download_directory_name("download-incomplete"));
@@ -2746,7 +2875,7 @@ mod tests {
         let outside = root.join("outside");
         fs::create_dir_all(&directory).unwrap();
         fs::create_dir(&outside).unwrap();
-        let outside_file = outside.join("Shazam-Setup-0.1.2-x64.exe");
+        let outside_file = outside.join("OpenShazam-Setup-0.1.2-x64.exe");
         write_old_file(&outside_file);
         let junction = directory.join("download-123-456-789");
         assert!(is_download_directory_name(
@@ -2777,7 +2906,7 @@ mod tests {
         let outside = root.join("outside");
         fs::create_dir_all(&app_directory).unwrap();
         fs::create_dir(&outside).unwrap();
-        let outside_file = outside.join("Shazam-Setup-0.1.2-x64.exe");
+        let outside_file = outside.join("OpenShazam-Setup-0.1.2-x64.exe");
         write_old_file(&outside_file);
         let junction = app_directory.join("Updates");
         create_junction(&junction, &outside);

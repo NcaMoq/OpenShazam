@@ -87,17 +87,19 @@ pub(super) fn resolve_page_link_for_generation(
 }
 
 pub(super) fn refresh_track_page_urls(app: &mut AppState) {
-    for track in &mut app.history {
-        if track.page_url.is_none() {
-            track.page_url = track
-                .config_generation
-                .and_then(|generation| app.ui_configs.get(&generation))
-                .and_then(|config| {
-                    resolve_page_link(
-                        config.web_track_url_template.as_deref(),
-                        track.track_key.as_deref(),
-                    )
-                });
+    for history in [&mut app.history, &mut app.all_history] {
+        for track in history {
+            if track.page_url.is_none() {
+                track.page_url = track
+                    .config_generation
+                    .and_then(|generation| app.ui_configs.get(&generation))
+                    .and_then(|config| {
+                        resolve_page_link(
+                            config.web_track_url_template.as_deref(),
+                            track.track_key.as_deref(),
+                        )
+                    });
+            }
         }
     }
     if let MainPhase::Matched { track, .. } = &mut app.phase {

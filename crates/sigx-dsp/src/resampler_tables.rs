@@ -1,5 +1,6 @@
-//! Generated numeric FIR coefficients recovered from the Mac arm64 oracle.
-//! The source binary is not part of this crate or the deliverable.
+//! Numeric FIR coefficient bit patterns recovered by reverse-engineering
+//! Shazam for macOS and implemented in OpenShazam's SigX resampler. The source
+//! binary is not part of this crate or the deliverable.
 
 pub(crate) const RESAMPLE_3_TO_1: [u32; 128] = [
     0xb823e341u32,

@@ -1,9 +1,9 @@
 #![allow(unknown_lints, clippy::manual_is_multiple_of)]
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, test))]
 use std::io;
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 use std::env;
 
 use std::sync::{
@@ -11,7 +11,7 @@ use std::sync::{
     Arc,
 };
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 use std::sync::atomic::AtomicU64;
 
 #[cfg(windows)]
@@ -23,13 +23,9 @@ use openshazam_controller::{
     SessionId,
 };
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 static NEXT_UI_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(target_os = "macos")]
-use std::process::Command;
-
-#[cfg(any(windows, test, target_os = "macos"))]
 #[cfg(any(test, all(windows, feature = "dev-cli")))]
 use sigx_core::{Config, SigX};
 
@@ -59,32 +55,39 @@ use shazam_http_lab::NativeTaggingRequestContext;
 #[cfg(windows)]
 use shazam_progressive::SessionStatus;
 
-#[cfg(all(target_os = "macos", feature = "dev-cli"))]
-use shazam_progressive::SessionStatus;
-
 #[cfg(test)]
 const CAPTURE_RATE: u32 = 16_000;
-#[cfg(all(target_os = "macos", feature = "dev-cli"))]
-#[path = "macos_capture.rs"]
-pub(crate) mod macos_capture;
-
-#[cfg(all(target_os = "macos", feature = "dev-cli"))]
-pub(super) fn manual_completion_is_normal(
-    status: SessionStatus,
-    matched: bool,
-    no_match_seen: bool,
-) -> bool {
-    status == SessionStatus::Succeeded
-        || (status == SessionStatus::Exhausted && (matched || no_match_seen))
-}
-
-#[cfg(target_os = "macos")]
-use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProgressiveCaptureMode {
     pub tagging_type: NativeTaggingType,
     pub request_context: Option<NativeTaggingRequestContext>,
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) struct DefaultPlaybackDeviceChanged;
+
+#[cfg(windows)]
+impl std::fmt::Display for DefaultPlaybackDeviceChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the default Windows playback device changed")
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for DefaultPlaybackDeviceChanged {}
+
+#[cfg(windows)]
+fn capture_error_for_device_change<E: std::error::Error + 'static>(
+    error: E,
+    default_device_changed: Option<&AtomicBool>,
+) -> Box<dyn std::error::Error> {
+    if default_device_changed.is_some_and(|changed| changed.load(Ordering::Acquire)) {
+        Box::new(DefaultPlaybackDeviceChanged)
+    } else {
+        Box::new(error)
+    }
 }
 
 #[derive(Clone)]
@@ -121,7 +124,7 @@ const fn decode_native_context(value: u8) -> Option<NativeTaggingRequestContext>
     }
 }
 
-#[cfg(all(feature = "dev-cli", any(windows, target_os = "macos")))]
+#[cfg(all(windows, feature = "dev-cli"))]
 fn progressive_log(jsonl_output: bool, message: impl std::fmt::Display) {
     if jsonl_output {
         eprintln!("{message}");
@@ -141,7 +144,7 @@ fn progressive_log_for_backend(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 fn elapsed_ns(started: Instant) -> u64 {
     started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
@@ -154,7 +157,7 @@ fn progressive_log_for_backend(
 ) {
 }
 
-#[cfg(all(feature = "dev-cli", any(windows, target_os = "macos")))]
+#[cfg(all(windows, feature = "dev-cli"))]
 fn emit_manual_ui_event(
     event: &shazam_http_lab::NativeManualUiEvent,
     jsonl_output: bool,
@@ -195,7 +198,7 @@ fn emit_manual_ui_event(
     }
 }
 
-#[cfg(all(feature = "dev-cli", any(windows, target_os = "macos")))]
+#[cfg(all(windows, feature = "dev-cli"))]
 fn emit_auto_ui_event(
     event: &shazam_http_lab::NativeAutoUiEvent,
     jsonl_output: bool,
@@ -232,12 +235,12 @@ fn emit_auto_ui_event(
     }
 }
 
-#[cfg(all(feature = "dev-cli", any(windows, target_os = "macos")))]
+#[cfg(all(windows, feature = "dev-cli"))]
 fn ui_config_snapshot_jsonl_enabled() -> bool {
     env::var_os("OPENSHZAM_UI_CONFIG_SNAPSHOT_JSONL").is_some_and(|value| value == "1")
 }
 
-#[cfg(all(feature = "dev-cli", any(windows, target_os = "macos")))]
+#[cfg(all(windows, feature = "dev-cli"))]
 fn emit_session_timeout_event(tagging_type: NativeTaggingType, jsonl_output: bool) {
     if jsonl_output {
         println!(
@@ -249,7 +252,7 @@ fn emit_session_timeout_event(tagging_type: NativeTaggingType, jsonl_output: boo
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 #[cfg_attr(not(feature = "dev-cli"), allow(dead_code))] // The no-CLI product build intentionally ignores diagnostic UI snapshots.
 #[derive(Clone, Copy)]
 struct ProgressiveUiConfigInputs {
@@ -262,7 +265,7 @@ struct ProgressiveUiConfigInputs {
     jsonl_output: bool,
 }
 
-#[cfg(all(feature = "dev-cli", any(windows, target_os = "macos")))]
+#[cfg(all(windows, feature = "dev-cli"))]
 fn emit_progressive_ui_config(
     configuration: &shazam_http_lab::ShazamConfiguration,
     inputs: ProgressiveUiConfigInputs,
@@ -297,7 +300,7 @@ fn emit_progressive_ui_config(
     Ok(generation)
 }
 
-#[cfg(all(not(feature = "dev-cli"), any(windows, target_os = "macos")))]
+#[cfg(all(not(feature = "dev-cli"), windows))]
 fn emit_progressive_ui_config(
     _configuration: &shazam_http_lab::ShazamConfiguration,
     _inputs: ProgressiveUiConfigInputs,
@@ -305,7 +308,7 @@ fn emit_progressive_ui_config(
     Ok(NEXT_UI_CONFIG_GENERATION.fetch_add(1, Ordering::AcqRel))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 fn notify_after_retry_dispatch_ack<E>(
     wait_for_dispatch_ack: impl FnOnce() -> Result<(), E>,
     notify: impl FnOnce(),
@@ -327,7 +330,7 @@ fn qpc_timestamp_to_unix_ms(
     current_unix_ms.checked_sub(elapsed_ms)
 }
 
-#[cfg(any(windows, test, all(target_os = "macos", feature = "dev-cli")))]
+#[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ManualTriggerSignal {
     Enter,
@@ -335,23 +338,6 @@ pub(crate) enum ManualTriggerSignal {
     EndOfInput,
     #[cfg(any(test, feature = "dev-cli"))]
     InputError(String),
-}
-
-#[cfg(all(target_os = "macos", feature = "dev-cli"))]
-fn spawn_manual_trigger_receiver() -> std::sync::mpsc::Receiver<ManualTriggerSignal> {
-    // Keep blocking stdin reads off the CoreAudio capture thread. The queue
-    // contains at most one terminal trigger and never stores microphone audio.
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut line = String::new();
-        let signal = match io::stdin().read_line(&mut line) {
-            Ok(0) => ManualTriggerSignal::EndOfInput,
-            Ok(_) => ManualTriggerSignal::Enter,
-            Err(error) => ManualTriggerSignal::InputError(error.to_string()),
-        };
-        let _ = sender.send(signal);
-    });
-    receiver
 }
 
 #[cfg(any(windows, test))]
@@ -420,98 +406,6 @@ fn ignore_expected_timeout<E>(
     }
 }
 
-#[cfg(target_os = "macos")]
-fn config_request_profile_from_host() -> Result<shazam_http_lab::ConfigRequestProfile, String> {
-    let language = env_setting("SHAZAM_CONFIG_LANGUAGE")
-        .or_else(|| {
-            command_value("defaults", &["read", "-g", "AppleLanguages"]).and_then(|raw| {
-                first_quoted_value(&raw).map(|value| {
-                    value
-                        .split(['-', '_'])
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned()
-                })
-            })
-        })
-        .or_else(|| {
-            locale_from_environment().and_then(|locale| locale.split('_').next().map(str::to_owned))
-        })
-        .unwrap_or_else(|| "en".into());
-    let locale = env_setting("SHAZAM_CONFIG_LOCALE")
-        .or_else(|| {
-            command_value("defaults", &["read", "-g", "AppleLocale"])
-                .map(|value| {
-                    value
-                        .trim()
-                        .split('.')
-                        .next()
-                        .unwrap_or_default()
-                        .replace('-', "_")
-                })
-                .filter(|value| !value.is_empty())
-        })
-        .or_else(locale_from_environment)
-        .unwrap_or_else(|| "en_US".into());
-    let model = env_setting("SHAZAM_CONFIG_MODEL")
-        .or_else(|| command_value("sysctl", &["-n", "hw.model"]))
-        .ok_or_else(|| {
-            "could not read the Mac model (set SHAZAM_CONFIG_MODEL to override)".to_owned()
-        })?;
-    let os_version = env_setting("SHAZAM_CONFIG_OS_VERSION")
-        .or_else(|| command_value("sw_vers", &["-productVersion"]))
-        .ok_or_else(|| {
-            "could not read macOS version (set SHAZAM_CONFIG_OS_VERSION to override)".to_owned()
-        })?;
-    let os_build = env_setting("SHAZAM_CONFIG_OS_BUILD")
-        .or_else(|| command_value("sw_vers", &["-buildVersion"]))
-        .ok_or_else(|| {
-            "could not read macOS build (set SHAZAM_CONFIG_OS_BUILD to override)".to_owned()
-        })?;
-
-    Ok(shazam_http_lab::ConfigRequestProfile {
-        country: env_setting("SHAZAM_CONFIG_COUNTRY").unwrap_or_else(|| "-".into()),
-        language,
-        locale,
-        model,
-        os_version,
-        os_build,
-        app_version: "2.11.0".into(),
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn env_setting(name: &str) -> Option<String> {
-    env::var(name).ok().filter(|value| !value.trim().is_empty())
-}
-
-#[cfg(target_os = "macos")]
-fn command_value(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-    (!value.is_empty()).then_some(value)
-}
-
-#[cfg(target_os = "macos")]
-fn first_quoted_value(value: &str) -> Option<String> {
-    let start = value.find('"')? + 1;
-    let end = start + value[start..].find('"')?;
-    Some(value[start..end].to_owned())
-}
-
-#[cfg(target_os = "macos")]
-fn locale_from_environment() -> Option<String> {
-    let locale = env::var("LC_ALL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| env::var("LANG").ok())?;
-    let locale = locale.split('.').next()?.replace('-', "_");
-    (!locale.is_empty()).then_some(locale)
-}
-
 #[cfg(test)]
 fn decode_mono_f32le(bytes: &[u8]) -> io::Result<Vec<f32>> {
     if bytes.len() % 4 != 0 {
@@ -548,6 +442,7 @@ struct CaptureAccumulator {
     sigx: SigX,
     target_frames: usize,
     frames_seen: usize,
+    peak_sample: f32,
 }
 
 #[cfg(any(test, all(windows, feature = "dev-cli")))]
@@ -576,6 +471,7 @@ impl CaptureAccumulator {
             sigx,
             target_frames,
             frames_seen: 0,
+            peak_sample: 0.0,
         })
     }
 
@@ -618,7 +514,7 @@ impl CaptureAccumulator {
         self.push_samples(&samples)
     }
 
-    #[cfg(any(windows, test, target_os = "macos"))]
+    #[cfg(any(windows, test))]
     fn push_interleaved_f32(&mut self, samples: &[f32], channels: usize) -> io::Result<()> {
         if channels == 0 || samples.len() % channels != 0 {
             return Err(io::Error::new(
@@ -650,12 +546,33 @@ impl CaptureAccumulator {
                 "capture packet contains a non-finite sample",
             ));
         }
+        self.peak_sample = self.peak_sample.max(
+            samples
+                .iter()
+                .fold(0.0_f32, |peak, sample| peak.max(sample.abs())),
+        );
         self.sigx.push_f32(samples).map_err(core_error)?;
         self.frames_seen += samples.len();
         Ok(())
     }
 
     fn finish(&self) -> io::Result<Vec<u8>> {
+        self.finish_with_peak().map(|(signature, _)| signature)
+    }
+
+    #[cfg(any(test, all(windows, feature = "dev-cli")))]
+    fn finish_non_silent(&self) -> io::Result<Vec<u8>> {
+        let signature = self.finish()?;
+        if self.peak_sample == 0.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WASAPI capture contained only digital silence; verify the selected device is enabled, unmuted, and receiving an audio signal",
+            ));
+        }
+        Ok(signature)
+    }
+
+    fn finish_with_peak(&self) -> io::Result<(Vec<u8>, f32)> {
         if self.frames_seen != self.target_frames {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -665,23 +582,36 @@ impl CaptureAccumulator {
                 ),
             ));
         }
-        self.sigx.signature().map_err(core_error)
+        let signature = self.sigx.signature().map_err(core_error)?;
+        Ok((signature, self.peak_sample))
     }
 }
 
 #[cfg(all(windows, feature = "dev-cli"))]
-pub fn list_render_devices() -> Result<(), Box<dyn std::error::Error>> {
+pub fn list_devices() -> Result<(), Box<dyn std::error::Error>> {
     use wasapi::{initialize_mta, DeviceEnumerator, Direction};
 
     initialize_mta().ok()?;
     let enumerator = DeviceEnumerator::new()?;
+    print_wasapi_devices(&enumerator, &Direction::Render, "Playback devices")?;
+    print_wasapi_devices(&enumerator, &Direction::Capture, "Microphone input devices")?;
+    Ok(())
+}
+
+#[cfg(all(windows, feature = "dev-cli"))]
+fn print_wasapi_devices(
+    enumerator: &wasapi::DeviceEnumerator,
+    direction: &wasapi::Direction,
+    heading: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let default_id = enumerator
-        .get_default_device(&Direction::Render)
+        .get_default_device(direction)
         .and_then(|device| device.get_id())
         .ok();
-    let devices = enumerator.get_device_collection(&Direction::Render)?;
+    let devices = enumerator.get_device_collection(direction)?;
+    println!("{heading}:");
     if devices.get_nbr_devices()? == 0 {
-        println!("No active Windows playback devices were found.");
+        println!("  No active devices were found.");
         return Ok(());
     }
     for index in 0..devices.get_nbr_devices()? {
@@ -692,9 +622,61 @@ pub fn list_render_devices() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             ""
         };
-        println!("{}{}\n  {id}", device.get_friendlyname()?, default_marker);
+        println!(
+            "  {}{}\n    {id}",
+            device.get_friendlyname()?,
+            default_marker
+        );
     }
     Ok(())
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum WindowsCaptureSource {
+    Loopback,
+    #[cfg(feature = "dev-cli")]
+    Microphone,
+}
+
+#[cfg(windows)]
+impl WindowsCaptureSource {
+    fn endpoint_direction(self) -> wasapi::Direction {
+        match self {
+            Self::Loopback => wasapi::Direction::Render,
+            #[cfg(feature = "dev-cli")]
+            Self::Microphone => wasapi::Direction::Capture,
+        }
+    }
+
+    #[cfg(feature = "dev-cli")]
+    fn label(self) -> &'static str {
+        match self {
+            Self::Loopback => "system playback",
+            #[cfg(feature = "dev-cli")]
+            Self::Microphone => "microphone input",
+        }
+    }
+
+    fn endpoint_label(self) -> &'static str {
+        match self {
+            Self::Loopback => "playback",
+            #[cfg(feature = "dev-cli")]
+            Self::Microphone => "capture",
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_default_playback_device_change(
+    direction: wasapi::Direction,
+    role: wasapi::Role,
+    current_device_id: &str,
+    new_device_id: Option<&str>,
+) -> bool {
+    direction == wasapi::Direction::Render
+        && role == wasapi::Role::Console
+        && new_device_id != Some(current_device_id)
 }
 
 #[cfg(all(windows, feature = "dev-cli"))]
@@ -702,25 +684,57 @@ pub fn capture_loopback_signature(
     selected_device_id: Option<&str>,
     capture_seconds: usize,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    capture_wasapi_signature(
+        WindowsCaptureSource::Loopback,
+        selected_device_id,
+        capture_seconds,
+    )
+}
+
+#[cfg(all(windows, feature = "dev-cli"))]
+pub fn capture_microphone_signature(
+    selected_device_id: Option<&str>,
+    capture_seconds: usize,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    capture_wasapi_signature(
+        WindowsCaptureSource::Microphone,
+        selected_device_id,
+        capture_seconds,
+    )
+}
+
+#[cfg(all(windows, feature = "dev-cli"))]
+fn capture_wasapi_signature(
+    source: WindowsCaptureSource,
+    selected_device_id: Option<&str>,
+    capture_seconds: usize,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     use wasapi::{initialize_mta, AudioCaptureClient, DeviceEnumerator, Direction, StreamMode};
 
     initialize_mta().ok()?;
     let enumerator = DeviceEnumerator::new()?;
+    let endpoint_direction = source.endpoint_direction();
     let device = match selected_device_id {
         Some(device_id) => enumerator.get_device(device_id)?,
         None => enumerator
-            .get_default_device(&Direction::Render)
+            .get_default_device(&endpoint_direction)
             .map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("no default Windows playback device is available: {error:?}"),
+                    format!(
+                        "no default Windows {} device is available: {error:?}",
+                        source.endpoint_label()
+                    ),
                 )
             })?,
     };
-    if device.get_direction() != Direction::Render {
+    if device.get_direction() != endpoint_direction {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "the selected endpoint is not a playback device; use `list-devices` to choose an output",
+            format!(
+                "the selected endpoint is not a {} device; use `list-devices` to choose one",
+                source.endpoint_label()
+            ),
         )
         .into());
     }
@@ -740,10 +754,10 @@ pub fn capture_loopback_signature(
             (native_format, false)
         } else {
             audio_client = device.get_iaudioclient()?;
-            (canonical_loopback_format(), true)
+            (canonical_capture_format(), true)
         }
     } else {
-        (canonical_loopback_format(), true)
+        (canonical_capture_format(), true)
     };
     if auto_convert {
         println!(
@@ -779,10 +793,11 @@ pub fn capture_loopback_signature(
     };
 
     println!(
-        "Capturing {capture_seconds}s of system playback from {device_name:?} at {sample_rate} Hz, {channels} channel(s)..."
+        "Capturing {capture_seconds}s of {} from {device_name:?} at {sample_rate} Hz, {channels} channel(s)...",
+        source.label()
     );
     audio_client.start_stream()?;
-    let capture_result = capture_loopback_frames(
+    let capture_result = capture_wasapi_frames(
         &capture,
         &event,
         &format,
@@ -794,9 +809,10 @@ pub fn capture_loopback_signature(
     capture_result?;
     stop_result?;
 
-    let signature = accumulator.finish()?;
+    let signature = accumulator.finish_non_silent()?;
     println!(
-        "WASAPI loopback capture complete: {capture_seconds}s PCM -> Pure Rust SigX ({} bytes).",
+        "WASAPI {} capture complete: {capture_seconds}s PCM -> Pure Rust SigX ({} bytes).",
+        source.label(),
         signature.len()
     );
     Ok(signature)
@@ -893,9 +909,50 @@ pub(crate) fn recognize_loopback_progressive_controlled(
     mode: ProgressiveCaptureMode,
     context_state: NativeContextState,
     jsonl_output: bool,
+    control: WindowsProgressiveControl,
+) -> Result<SessionEndReason, Box<dyn std::error::Error>> {
+    recognize_wasapi_progressive_controlled(
+        WindowsCaptureSource::Loopback,
+        selected_device_id,
+        mode,
+        context_state,
+        jsonl_output,
+        control,
+    )
+}
+
+#[cfg(windows)]
+#[cfg(feature = "dev-cli")]
+pub(crate) fn recognize_microphone_progressive_controlled(
+    selected_device_id: Option<&str>,
+    mode: ProgressiveCaptureMode,
+    context_state: NativeContextState,
+    jsonl_output: bool,
+    control: WindowsProgressiveControl,
+) -> Result<SessionEndReason, Box<dyn std::error::Error>> {
+    recognize_wasapi_progressive_controlled(
+        WindowsCaptureSource::Microphone,
+        selected_device_id,
+        mode,
+        context_state,
+        jsonl_output,
+        control,
+    )
+}
+
+#[cfg(windows)]
+fn recognize_wasapi_progressive_controlled(
+    source: WindowsCaptureSource,
+    selected_device_id: Option<&str>,
+    mode: ProgressiveCaptureMode,
+    context_state: NativeContextState,
+    jsonl_output: bool,
     mut control: WindowsProgressiveControl,
 ) -> Result<SessionEndReason, Box<dyn std::error::Error>> {
-    use wasapi::{initialize_mta, AudioCaptureClient, DeviceEnumerator, Direction, StreamMode};
+    use wasapi::{
+        initialize_mta, AudioCaptureClient, DeviceEnumerator, DeviceEventCallbacks, Direction,
+        StreamMode,
+    };
 
     if mode.tagging_type == NativeTaggingType::Auto && context_state.current().is_none() {
         return Err(io::Error::new(
@@ -907,24 +964,57 @@ pub(crate) fn recognize_loopback_progressive_controlled(
 
     initialize_mta().ok()?;
     let enumerator = DeviceEnumerator::new()?;
+    let endpoint_direction = source.endpoint_direction();
     let device = match selected_device_id {
         Some(device_id) => enumerator.get_device(device_id)?,
         None => enumerator
-            .get_default_device(&Direction::Render)
+            .get_default_device(&endpoint_direction)
             .map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("no default Windows playback device is available: {error:?}"),
+                    format!(
+                        "no default Windows {} device is available: {error:?}",
+                        source.endpoint_label()
+                    ),
                 )
             })?,
     };
-    if device.get_direction() != Direction::Render {
+    if device.get_direction() != endpoint_direction {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "the selected endpoint is not a playback device; use `list-devices` to choose an output",
+            format!(
+                "the selected endpoint is not a {} device; use `list-devices` to choose one",
+                source.endpoint_label()
+            ),
         )
         .into());
     }
+    let default_device_monitor = if matches!(source, WindowsCaptureSource::Loopback)
+        && mode.tagging_type == NativeTaggingType::Auto
+        && selected_device_id.is_none()
+    {
+        let current_device_id = device.get_id()?;
+        let changed = Arc::new(AtomicBool::new(false));
+        let callback_changed = Arc::clone(&changed);
+        let mut callbacks = DeviceEventCallbacks::new();
+        callbacks.set_default_device_callback(move |direction, role, device_id| {
+            if is_default_playback_device_change(
+                direction,
+                role,
+                &current_device_id,
+                device_id.as_deref(),
+            ) {
+                callback_changed.store(true, Ordering::Release);
+            }
+        });
+        let registration = enumerator.register_notification_callback(callbacks)?;
+        Some((changed, registration))
+    } else {
+        None
+    };
+    let default_device_changed = default_device_monitor
+        .as_ref()
+        .map(|(changed, _registration)| changed);
     let device_name = device.get_friendlyname()?;
     let mut audio_client = device.get_iaudioclient()?;
     let native_format = audio_client.get_mixformat()?;
@@ -941,10 +1031,10 @@ pub(crate) fn recognize_loopback_progressive_controlled(
             (native_format, false)
         } else {
             audio_client = device.get_iaudioclient()?;
-            (canonical_loopback_format(), true)
+            (canonical_capture_format(), true)
         }
     } else {
-        (canonical_loopback_format(), true)
+        (canonical_capture_format(), true)
     };
     if auto_convert {
         let (_, minimum_period_hns) = audio_client.get_device_period()?;
@@ -1337,6 +1427,9 @@ pub(crate) fn recognize_loopback_progressive_controlled(
 
     let capture_result = (|| -> Result<(), Box<dyn std::error::Error>> {
         'capture: while !session.is_terminal() {
+            if default_device_changed.is_some_and(|changed| changed.load(Ordering::Acquire)) {
+                return Err(Box::new(DefaultPlaybackDeviceChanged));
+            }
             if cancelled.load(Ordering::Acquire) {
                 session.cancel();
                 request_cancelled.store(true, Ordering::Release);
@@ -1368,7 +1461,13 @@ pub(crate) fn recognize_loopback_progressive_controlled(
 
             ignore_expected_timeout(event.wait_for_event(100), |error| {
                 matches!(error, wasapi::WasapiError::EventTimeout)
+            })
+            .map_err(|error| {
+                capture_error_for_device_change(error, default_device_changed.map(Arc::as_ref))
             })?;
+            if default_device_changed.is_some_and(|changed| changed.load(Ordering::Acquire)) {
+                return Err(Box::new(DefaultPlaybackDeviceChanged));
+            }
             if cancelled.load(Ordering::Acquire) {
                 session.cancel();
                 request_cancelled.store(true, Ordering::Release);
@@ -1401,13 +1500,23 @@ pub(crate) fn recognize_loopback_progressive_controlled(
                 break 'capture;
             }
             loop {
-                let Some(packet_frames) = capture.get_next_packet_size()? else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "WASAPI capture client did not report shared-mode packet sizes",
-                    )
-                    .into());
-                };
+                let packet_frames = capture
+                    .get_next_packet_size()
+                    .map_err(|error| {
+                        capture_error_for_device_change(
+                            error,
+                            default_device_changed.map(Arc::as_ref),
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        capture_error_for_device_change(
+                            io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "WASAPI capture client did not report shared-mode packet sizes",
+                            ),
+                            default_device_changed.map(Arc::as_ref),
+                        )
+                    })?;
                 if packet_frames == 0 {
                     break;
                 }
@@ -1417,7 +1526,14 @@ pub(crate) fn recognize_loopback_progressive_controlled(
                         io::Error::new(io::ErrorKind::InvalidData, "packet too large")
                     })?;
                 packet_scratch.bytes.resize(byte_count, 0);
-                let (read_frames, info) = capture.read_from_device(&mut packet_scratch.bytes)?;
+                let (read_frames, info) = capture
+                    .read_from_device(&mut packet_scratch.bytes)
+                    .map_err(|error| {
+                        capture_error_for_device_change(
+                            error,
+                            default_device_changed.map(Arc::as_ref),
+                        )
+                    })?;
                 if read_frames == 0 {
                     continue;
                 }
@@ -2022,7 +2138,7 @@ fn env_optional_u64_setting(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 fn frames_for_ms(sample_rate: u32, duration_ms: u64) -> Result<usize, io::Error> {
     let frames = u64::from(sample_rate)
         .checked_mul(duration_ms)
@@ -2042,7 +2158,7 @@ fn frames_for_ms(sample_rate: u32, duration_ms: u64) -> Result<usize, io::Error>
     })
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, test))]
 fn milliseconds_for_frames(sample_rate: u32, frames: usize) -> Result<u64, io::Error> {
     if sample_rate == 0 {
         return Err(io::Error::new(
@@ -2139,15 +2255,7 @@ fn service_windows_progressive(
         let tracked = session.in_flight_attempts().contains(&completion.attempt);
         let was_terminal = session.is_terminal();
         if tracked {
-            let recognition_error_kind = completion.error.map(|_| match &completion.outcome {
-                RecognitionOutcome::TransportFailure => RecognitionErrorKind::Transport,
-                RecognitionOutcome::MatcherFailure { .. } | RecognitionOutcome::InvalidResponse => {
-                    RecognitionErrorKind::Internal
-                }
-                RecognitionOutcome::Match { .. } | RecognitionOutcome::NoMatch { .. } => {
-                    RecognitionErrorKind::Internal
-                }
-            });
+            let recognition_error_kind = completion.error_kind;
             let retry = match completion.outcome {
                 RecognitionOutcome::Match { retry }
                 | RecognitionOutcome::NoMatch { retry }
@@ -2359,6 +2467,7 @@ fn service_windows_progressive(
                                 outcome: RecognitionOutcome::Match { retry },
                                 candidates,
                                 error: None,
+                                error_kind: None,
                             }
                         }
                         shazam_http_lab::ProgressiveHttpResponse::NoMatch(retry) => {
@@ -2368,6 +2477,7 @@ fn service_windows_progressive(
                                 outcome: RecognitionOutcome::NoMatch { retry },
                                 candidates: Vec::new(),
                                 error: None,
+                                error_kind: None,
                             }
                         }
                         shazam_http_lab::ProgressiveHttpResponse::HttpError { status, retry } => {
@@ -2381,6 +2491,7 @@ fn service_windows_progressive(
                                 } else {
                                     "HTTP response was unsuccessful; body withheld"
                                 }),
+                                error_kind: Some(RecognitionErrorKind::Internal),
                             }
                         }
                         shazam_http_lab::ProgressiveHttpResponse::InvalidResponse => {
@@ -2390,6 +2501,7 @@ fn service_windows_progressive(
                                 outcome: RecognitionOutcome::InvalidResponse,
                                 candidates: Vec::new(),
                                 error: Some("response had no recognized track or retry metadata"),
+                                error_kind: Some(RecognitionErrorKind::Internal),
                             }
                         }
                         shazam_http_lab::ProgressiveHttpResponse::ParseFailure { retry } => {
@@ -2403,6 +2515,7 @@ fn service_windows_progressive(
                                 } else {
                                     "response parsing failed; no Native retry is available"
                                 }),
+                                error_kind: Some(RecognitionErrorKind::Internal),
                             }
                         }
                     },
@@ -2427,6 +2540,14 @@ fn service_windows_progressive(
                                 "HTTPS request failed; following Native retry to the configured maximum"
                             } else {
                                 "HTTPS request failed; response details withheld"
+                            }),
+                            error_kind: Some(match error {
+                                shazam_http_lab::Error::Offline(_) => RecognitionErrorKind::Offline,
+                                shazam_http_lab::Error::NetworkFailure(_)
+                                | shazam_http_lab::Error::Transport(_) => {
+                                    RecognitionErrorKind::Transport
+                                }
+                                _ => RecognitionErrorKind::Internal,
                             }),
                         }
                     }
@@ -2495,6 +2616,7 @@ struct WindowsRecognitionCompletion {
     outcome: RecognitionOutcome,
     candidates: Vec<shazam_http_lab::TrackCandidate>,
     error: Option<&'static str>,
+    error_kind: Option<RecognitionErrorKind>,
 }
 
 #[cfg(windows)]
@@ -2522,19 +2644,13 @@ impl Drop for WindowsCompletionGuard {
                 outcome: RecognitionOutcome::InvalidResponse,
                 candidates: Vec::new(),
                 error: Some("recognition HTTP worker panicked"),
+                error_kind: Some(RecognitionErrorKind::Internal),
             });
         }
     }
 }
 
-#[cfg(target_os = "macos")]
-fn downmix_interleaved_f32(samples: &[f32], channels: usize) -> Result<Vec<f32>, io::Error> {
-    let mut mono = Vec::new();
-    downmix_interleaved_f32_into(samples, channels, &mut mono)?;
-    Ok(mono)
-}
-
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 fn downmix_interleaved_f32_into(
     samples: &[f32],
     channels: usize,
@@ -2563,7 +2679,7 @@ fn downmix_interleaved_f32_into(
 }
 
 #[cfg(windows)]
-fn canonical_loopback_format() -> wasapi::WaveFormat {
+fn canonical_capture_format() -> wasapi::WaveFormat {
     wasapi::WaveFormat::new(32, 32, &wasapi::SampleType::Float, 48_000, 1, None)
 }
 
@@ -2629,7 +2745,7 @@ fn decode_wasapi_interleaved_into(
     }
     let channels = usize::from(format.get_nchannels());
     let bits = format.get_bitspersample();
-    let sample_bytes = (usize::from(bits) + 7) / 8;
+    let sample_bytes = usize::from(bits).div_ceil(8);
     let sample_count = frames
         .checked_mul(channels)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "capture packet too large"))?;
@@ -2692,7 +2808,7 @@ fn decode_wasapi_interleaved_into(
 }
 
 #[cfg(all(windows, feature = "dev-cli"))]
-fn capture_loopback_frames(
+fn capture_wasapi_frames(
     capture: &wasapi::AudioCaptureClient,
     event: &wasapi::Handle,
     format: &wasapi::WaveFormat,
@@ -2767,9 +2883,11 @@ fn capture_loopback_frames(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
+    use super::is_default_playback_device_change;
+    #[cfg(windows)]
     use super::notify_after_retry_dispatch_ack;
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     use super::NativeContextState;
     use super::{
         classify_manual_trigger_poll, decode_mono_f32le, fill_silent_samples,
@@ -2778,13 +2896,13 @@ mod tests {
     };
     #[cfg(windows)]
     use super::{push_timed_preroll, wasapi_packet_timestamp_ms, CaptureTimestampAnchor};
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     use shazam_http_lab::NativeTaggingRequestContext;
     #[cfg(windows)]
     use shazam_progressive::RollingPcmBuffer;
     use sigx_core::{Config, SigX};
     use sigx_format::Signature;
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     use std::cell::RefCell;
 
     #[test]
@@ -2811,6 +2929,43 @@ mod tests {
             }),
             Err(WaitError::DeviceFailure)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_changed_console_playback_default_requests_capture_restart() {
+        use wasapi::{Direction, Role};
+
+        assert!(is_default_playback_device_change(
+            Direction::Render,
+            Role::Console,
+            "old-device",
+            Some("new-device"),
+        ));
+        assert!(is_default_playback_device_change(
+            Direction::Render,
+            Role::Console,
+            "old-device",
+            None,
+        ));
+        assert!(!is_default_playback_device_change(
+            Direction::Render,
+            Role::Console,
+            "same-device",
+            Some("same-device"),
+        ));
+        assert!(!is_default_playback_device_change(
+            Direction::Capture,
+            Role::Console,
+            "old-device",
+            Some("new-device"),
+        ));
+        assert!(!is_default_playback_device_change(
+            Direction::Render,
+            Role::Communications,
+            "old-device",
+            Some("new-device"),
+        ));
     }
 
     #[cfg(windows)]
@@ -2878,7 +3033,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     #[test]
     fn native_context_state_changes_are_observed_by_later_request_workers() {
         let state = NativeContextState::new(Some(NativeTaggingRequestContext::Foreground));
@@ -2899,7 +3054,7 @@ mod tests {
         assert_eq!(milliseconds_for_frames(48_000, 147_456).unwrap(), 3_072);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     #[test]
     fn dispatch_ack_helper_runs_callback_after_acknowledgement() {
         let order = RefCell::new(Vec::new());
@@ -2971,7 +3126,7 @@ mod tests {
         assert_eq!(interleaved, [0.0; 6]);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     #[test]
     fn reused_downmix_buffer_preserves_sample_results() {
         let interleaved = [0.25, 0.5, -0.25, 0.75, 1.0, -1.0];
@@ -3144,6 +3299,29 @@ mod tests {
         direct.push_interleaved_f32(&mono, 1).unwrap();
 
         assert_eq!(interleaved.finish().unwrap(), direct.finish().unwrap());
+    }
+
+    #[test]
+    fn capture_peak_measures_the_downmixed_sigx_samples() {
+        let mut signal = CaptureAccumulator::new_for_rate(48_000, 2).unwrap();
+        signal
+            .push_interleaved_f32(&[0.5, -0.5, 0.25, 0.25], 2)
+            .unwrap();
+        let (signature, peak) = signal.finish_with_peak().unwrap();
+        assert_eq!(peak, 0.25);
+        Signature::parse(&signature).expect("captured Signature should parse");
+
+        let mut silence = CaptureAccumulator::new_for_rate(48_000, 2).unwrap();
+        silence
+            .push_interleaved_f32(&[0.0, 0.0, 0.0, 0.0], 2)
+            .unwrap();
+        let (_, silent_peak) = silence.finish_with_peak().unwrap();
+        assert_eq!(silent_peak, 0.0);
+        assert!(silence
+            .finish_non_silent()
+            .unwrap_err()
+            .to_string()
+            .contains("only digital silence"));
     }
 
     #[test]

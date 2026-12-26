@@ -2,17 +2,17 @@
 //! and exit-code handling live here; recognition itself is shared from the
 //! platform-independent engine module.
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 use crate::recognition;
 #[cfg(windows)]
 use crate::recognition::ManualTriggerSignal;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 use crate::recognition::NativeContextState;
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, test))]
 use crate::recognition::ProgressiveCaptureMode;
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, test))]
 use shazam_http_lab::NativeTaggingRequestContext;
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, test))]
 use shazam_progressive::NativeTaggingType;
 use std::{io, process::ExitCode};
 
@@ -64,20 +64,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(windows)]
     let result = run_windows_command(&args);
-    #[cfg(target_os = "macos")]
-    let result = run_macos_command(&args);
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     let result: Result<(), Box<dyn std::error::Error>> = {
         let _ = args;
         Err(Box::new(io::Error::new(
             io::ErrorKind::Unsupported,
-            "audio capture is available only on Windows and macOS",
+            "audio capture is available only on Windows",
         )))
     };
     result
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, test))]
 fn parse_progressive_capture_options(
     args: &[String],
     allow_device_id: bool,
@@ -186,7 +184,7 @@ fn parse_progressive_capture_options(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 fn watch_stdin_context_updates(
     initial: Option<NativeTaggingRequestContext>,
 ) -> Result<NativeContextState, io::Error> {
@@ -228,7 +226,7 @@ fn watch_stdin_context_updates(
 fn run_windows_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use std::{fs::OpenOptions, io::Write, path::Path};
     match args.first().map(String::as_str) {
-        Some("list-devices") if args.len() == 1 => recognition::list_render_devices(),
+        Some("list-devices") if args.len() == 1 => recognition::list_devices(),
         Some("capture-signature-loopback") if (3..=4).contains(&args.len()) => {
             let output = Path::new(&args[1]);
             refuse_overwrite(output)?;
@@ -249,60 +247,33 @@ fn run_windows_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             );
             Ok(())
         }
-        Some("recognize-loopback" | "recognize-loopback-progressive") => {
-            let (mode, jsonl_output, selected_device_id) =
-                parse_progressive_capture_options(&args[1..], true)?;
-            let context_state = watch_stdin_context_updates(mode.request_context)?;
-            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let signal_cancelled = std::sync::Arc::clone(&cancelled);
-            let accepted_control = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
-            let signal_control = std::sync::Arc::clone(&accepted_control);
-            ctrlc::set_handler(move || {
-                signal_cancelled.store(true, std::sync::atomic::Ordering::Release);
-                let _ = signal_control.compare_exchange(
-                    0,
-                    2,
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Acquire,
-                );
-            })?;
-            let manual_trigger_receiver = (mode.tagging_type == NativeTaggingType::Manual)
-                .then(spawn_manual_trigger_receiver);
-            let control = recognition::WindowsProgressiveControl {
-                cancelled,
-                stop_requested: Default::default(),
-                accepted_control,
-                config_generation: Default::default(),
-                config_fetching: Default::default(),
-                cleanup_failed: Default::default(),
-                manual_trigger_receiver,
-                events: None,
-            };
-            let reason = recognition::recognize_loopback_progressive_controlled(
-                selected_device_id.as_deref(),
-                mode,
-                context_state,
-                jsonl_output,
-                control,
+        Some("capture-signature-microphone" | "capture-signature-mic")
+            if (3..=4).contains(&args.len()) =>
+        {
+            let output = Path::new(&args[1]);
+            refuse_overwrite(output)?;
+            let capture_seconds = parse_capture_seconds(&args[2])?;
+            let signature = recognition::capture_microphone_signature(
+                args.get(3).map(String::as_str),
+                capture_seconds,
             )?;
-            match reason {
-                openshazam_controller::SessionEndReason::Matched
-                | openshazam_controller::SessionEndReason::NoMatch
-                | openshazam_controller::SessionEndReason::Stopped => Ok(()),
-                openshazam_controller::SessionEndReason::Cancelled
-                | openshazam_controller::SessionEndReason::Shutdown => Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "progressive recognition was cancelled",
-                )
-                .into()),
-                openshazam_controller::SessionEndReason::TimedOut => {
-                    Err(io::Error::other("progressive recognition timed out").into())
-                }
-                openshazam_controller::SessionEndReason::Exhausted
-                | openshazam_controller::SessionEndReason::Failed => {
-                    Err(io::Error::other("progressive recognition ended without a match").into())
-                }
-            }
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(output)?;
+            file.write_all(&signature)?;
+            println!(
+                "Wrote {} bytes to {} (local only; no network request was made)",
+                signature.len(),
+                output.display()
+            );
+            Ok(())
+        }
+        Some("recognize-loopback" | "recognize-loopback-progressive") => {
+            run_windows_progressive_command(&args[1..], false)
+        }
+        Some("recognize-microphone" | "recognize-mic") => {
+            run_windows_progressive_command(&args[1..], true)
         }
         _ => {
             print_windows_usage();
@@ -316,9 +287,86 @@ fn print_windows_usage() {
     eprintln!("usage: openshazam list-devices");
     eprintln!("   or: openshazam recognize-loopback [device-id] [--tagging-type manual|auto] [--native-context foreground|background] [--events-jsonl]");
     eprintln!("   or: openshazam recognize-loopback-progressive [device-id] [--tagging-type manual|auto] [--native-context foreground|background] [--events-jsonl] (alias)");
+    eprintln!("   or: openshazam recognize-microphone [device-id] [--tagging-type manual|auto] [--native-context foreground|background] [--events-jsonl]");
+    eprintln!("   or: openshazam recognize-mic [device-id] [--tagging-type manual|auto] [--native-context foreground|background] [--events-jsonl] (alias)");
     eprintln!(
         "   or: openshazam capture-signature-loopback <new-output.sig> <seconds> [device-id]"
     );
+    eprintln!(
+        "   or: openshazam capture-signature-microphone <new-output.sig> <seconds> [device-id]"
+    );
+    eprintln!(
+        "   or: openshazam capture-signature-mic <new-output.sig> <seconds> [device-id] (alias)"
+    );
+}
+
+#[cfg(windows)]
+fn run_windows_progressive_command(
+    args: &[String],
+    microphone: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (mode, jsonl_output, selected_device_id) = parse_progressive_capture_options(args, true)?;
+    let context_state = watch_stdin_context_updates(mode.request_context)?;
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal_cancelled = std::sync::Arc::clone(&cancelled);
+    let accepted_control = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let signal_control = std::sync::Arc::clone(&accepted_control);
+    ctrlc::set_handler(move || {
+        signal_cancelled.store(true, std::sync::atomic::Ordering::Release);
+        let _ = signal_control.compare_exchange(
+            0,
+            2,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    })?;
+    let manual_trigger_receiver =
+        (mode.tagging_type == NativeTaggingType::Manual).then(spawn_manual_trigger_receiver);
+    let control = recognition::WindowsProgressiveControl {
+        cancelled,
+        stop_requested: Default::default(),
+        accepted_control,
+        config_generation: Default::default(),
+        config_fetching: Default::default(),
+        cleanup_failed: Default::default(),
+        manual_trigger_receiver,
+        events: None,
+    };
+    let reason = if microphone {
+        recognition::recognize_microphone_progressive_controlled(
+            selected_device_id.as_deref(),
+            mode,
+            context_state,
+            jsonl_output,
+            control,
+        )?
+    } else {
+        recognition::recognize_loopback_progressive_controlled(
+            selected_device_id.as_deref(),
+            mode,
+            context_state,
+            jsonl_output,
+            control,
+        )?
+    };
+    match reason {
+        openshazam_controller::SessionEndReason::Matched
+        | openshazam_controller::SessionEndReason::NoMatch
+        | openshazam_controller::SessionEndReason::Stopped => Ok(()),
+        openshazam_controller::SessionEndReason::Cancelled
+        | openshazam_controller::SessionEndReason::Shutdown => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "progressive recognition was cancelled",
+        )
+        .into()),
+        openshazam_controller::SessionEndReason::TimedOut => {
+            Err(io::Error::other("progressive recognition timed out").into())
+        }
+        openshazam_controller::SessionEndReason::Exhausted
+        | openshazam_controller::SessionEndReason::Failed => {
+            Err(io::Error::other("progressive recognition ended without a match").into())
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -335,32 +383,7 @@ fn refuse_overwrite(output: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn run_macos_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    use std::path::Path;
-    match args.first().map(String::as_str) {
-        Some("capture-signature") if args.len() == 3 => {
-            let seconds = parse_capture_seconds(&args[2])?;
-            recognition::macos_capture::capture_signature(Path::new(&args[1]), seconds)
-        }
-        Some("recognize-microphone-progressive") => {
-            let (mode, jsonl_output, _) = parse_progressive_capture_options(&args[1..], false)?;
-            let context_state = watch_stdin_context_updates(mode.request_context)?;
-            recognition::macos_capture::recognize_progressive(
-                mode.tagging_type,
-                context_state,
-                jsonl_output,
-            )
-        }
-        _ => {
-            eprintln!("usage: openshazam capture-signature <new-output.sig> <seconds>");
-            eprintln!("   or: openshazam recognize-microphone-progressive [--tagging-type manual|auto] [--native-context foreground|background] [--events-jsonl]");
-            Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid command or arguments").into())
-        }
-    }
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, test))]
 fn parse_capture_seconds(value: &str) -> Result<usize, io::Error> {
     let seconds = value.parse::<usize>().map_err(|_| {
         io::Error::new(

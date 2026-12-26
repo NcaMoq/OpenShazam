@@ -331,11 +331,32 @@ impl CompositionStatusText {
             unsafe { self.labels[0].set_text(current.text(language), &self.format, dpi)? };
             self.labels[0].visual.SetOpacity(1.0)?;
             self.labels[1].visual.SetOpacity(0.0)?;
-            self.labels[0].visual.SetOffset(Vector3::default())?;
+            self.labels[0].visual.SetOffset(Vector3 {
+                X: 0.0,
+                Y: current.composition_vertical_offset(),
+                Z: 0.0,
+            })?;
             self.labels[1].visual.SetOffset(Vector3::default())?;
         }
         self.root.SetOpacity(1.0)?;
         self.last_state = Some(state);
+        Ok(())
+    }
+
+    /// Hide stale Composition labels before the renderer falls back to its
+    /// Direct2D-rasterized status text. Leaving the old visual tree visible
+    /// during a transient surface failure can show both status copies at once.
+    pub(super) fn hide(&mut self) -> windows::core::Result<()> {
+        // Hide the parent first so a later child failure cannot leave stale
+        // pixels visible over the fallback frame.
+        self.root.SetOpacity(0.0)?;
+        for label in &self.labels {
+            let _ = label.visual.StopAnimation(&HSTRING::from("Offset.Y"));
+            label.visual.SetOpacity(0.0)?;
+            label.visual.SetOffset(Vector3::default())?;
+        }
+        self.controllers = [None, None];
+        self.last_state = None;
         Ok(())
     }
 

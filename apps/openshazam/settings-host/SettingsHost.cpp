@@ -1,6 +1,7 @@
 // WinUI 3 Settings XAML Island hosted IN the native Rust/Win32 process.
 // No second recognition controller, process, webview, or legacy Win32 settings UI.
 #include "pch.h"
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <algorithm>
 #include <cstddef>
@@ -28,6 +29,19 @@ struct OpenShazamHistoryItem
     wchar_t const* artist;
     wchar_t const* recognizedAt;
     wchar_t const* pageUrl;
+};
+
+struct OpenShazamHistoryDiagnostics
+{
+    size_t snapshotCount;
+    size_t renderedCount;
+    int32_t selectedPage;
+    int32_t historyVisible;
+    int32_t refreshError;
+    double historyViewerWidth;
+    double historyViewerHeight;
+    double historyItemsWidth;
+    double historyItemsHeight;
 };
 
 static_assert(std::is_standard_layout_v<OpenShazamHistoryItem>);
@@ -87,6 +101,8 @@ namespace
     constexpr UINT WM_LANGUAGE_CHANGED = WM_APP + 0x4c;
     constexpr UINT WM_UPDATE_AUTO_CHANGED = WM_APP + 0x4f;
     constexpr UINT WM_UPDATE_ACTION = WM_APP + 0x50;
+    constexpr UINT WM_SETTINGS_PRESENTED_TO_OWNER = WM_APP + 0x51;
+    constexpr UINT WM_SETTINGS_FIRST_FRAME_TIMEOUT = WM_APP + 0x5a;
     constexpr uint32_t kAppearanceSystem = 0;
     constexpr uint32_t kAppearanceLight = 1;
     constexpr uint32_t kAppearanceDark = 2;
@@ -103,6 +119,8 @@ namespace
     constexpr double kStartupControlGroupWidthDips = 94.0;
     constexpr int kWidthDips = 1040;
     constexpr int kHeightDips = 680;
+    constexpr UINT_PTR kFirstFrameFallbackTimer = 0x5348;
+    constexpr UINT kFirstFrameFallbackDelayMs = 1200;
     constexpr int kMinimumClientWidthDips = 800;
     constexpr int kMinimumClientHeightDips = 480;
     constexpr wchar_t kStartupRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -164,7 +182,7 @@ namespace
         if (status == ERROR_FILE_NOT_FOUND) return false;
         if (status != ERROR_SUCCESS) ThrowRegistryError(status, "RegQueryValueExW failed");
         if (type != REG_SZ || byteCount < sizeof(wchar_t) || byteCount % sizeof(wchar_t) != 0)
-            throw std::runtime_error("The Shazam startup entry is not a valid REG_SZ value.");
+            throw std::runtime_error("The OpenShazam startup entry is not a valid REG_SZ value.");
 
         std::vector<wchar_t> value(byteCount / sizeof(wchar_t), L'\0');
         status = ::RegQueryValueExW(key.value, kStartupRunValue, nullptr, &type,
@@ -172,11 +190,11 @@ namespace
         if (status != ERROR_SUCCESS) ThrowRegistryError(status, "RegQueryValueExW failed");
         if (value.empty() || value.back() != L'\0' ||
             std::find(value.begin(), value.end() - 1, L'\0') != value.end() - 1)
-            throw std::runtime_error("The Shazam startup entry has malformed quoting or termination.");
+            throw std::runtime_error("The OpenShazam startup entry has malformed quoting or termination.");
         const std::wstring actual(value.begin(), value.end() - 1);
         const std::wstring expected = StartupCommand();
         if (::CompareStringOrdinal(actual.c_str(), -1, expected.c_str(), -1, TRUE) != CSTR_EQUAL)
-            throw std::runtime_error("The Shazam startup entry does not match this installation.");
+            throw std::runtime_error("The OpenShazam startup entry does not match this installation.");
         return true;
     }
 
@@ -229,7 +247,7 @@ namespace
         if (enable)
         {
             if (StartupDisabledInWindows())
-                throw std::runtime_error("Windows has disabled Shazam in Startup apps.");
+                throw std::runtime_error("Windows has disabled OpenShazam in Startup apps.");
             if (HasMatchingRunStartupValue()) return;
             DWORD disposition = 0;
             status = ::RegCreateKeyExW(HKEY_CURRENT_USER, kStartupRunKey, 0, nullptr,
@@ -375,6 +393,9 @@ namespace
         controls::NavigationViewItem historyNavigationItem{ nullptr };
         winrt::Microsoft::UI::Windowing::AppWindowTitleBar appWindowTitleBar{ nullptr };
         std::vector<HistoryRow> historySnapshot;
+        size_t historyRenderedCount{ 0 };
+        int32_t historyRefreshError{ S_OK };
+        int32_t selectedPage{ 0 };
         controls::Border startupCard{ nullptr };
         controls::Border appearanceCard{ nullptr };
         controls::Border languageCard{ nullptr };
@@ -538,6 +559,8 @@ namespace
         try
         {
             state->historyItems.Children().Clear();
+            state->historyRenderedCount = 0;
+            state->historyRefreshError = S_OK;
             const auto count = state->historySnapshot.size();
             state->historyEmpty.Visibility(count == 0
                 ? x::Visibility::Visible : x::Visibility::Collapsed);
@@ -636,11 +659,19 @@ namespace
                 {
                     state->historyItems.Children().Append(card);
                 }
+                ++state->historyRenderedCount;
 
             }
         }
+        catch (winrt::hresult_error const& error)
+        {
+            state->historyRefreshError = error.code().value;
+            // Keep the Settings host responsive even if a history row cannot
+            // be materialized while the WinUI island is changing state.
+        }
         catch (...)
         {
+            state->historyRefreshError = E_FAIL;
             // Keep the Settings host responsive even if a history row cannot
             // be materialized while the WinUI island is changing state.
         }
@@ -656,7 +687,6 @@ namespace
         {
             state->historySnapshot.clear();
             if (!items) count = 0;
-            count = (std::min)(count, size_t{100});
             state->historySnapshot.reserve(count);
             for (size_t index = 0; index < count; ++index)
             {
@@ -830,8 +860,8 @@ namespace
             if (state->startupDescription)
             {
                 const auto text = Localized(
-                    L"Start Shazam every time Windows starts",
-                    L"Windows\u3092\u8D77\u52D5\u3059\u308B\u305F\u3073\u306BShazam\u30A2\u30D7\u30EA\u3082\u8D77\u52D5");
+                    L"Start OpenShazam every time Windows starts",
+                    L"Windows\u3092\u8D77\u52D5\u3059\u308B\u305F\u3073\u306BOpenShazam\u3092\u8D77\u52D5");
                 state->startupDescription.Text(text);
                 automation::AutomationProperties::SetName(state->startupDescription, text);
             }
@@ -985,25 +1015,9 @@ namespace
                         ? winrt::Microsoft::UI::Windowing::TitleBarTheme::Dark
                         : winrt::Microsoft::UI::Windowing::TitleBarTheme::Light);
                 state->appWindowTitleBar.PreferredTheme(titleBarTheme);
-                // With content extended into the title bar, keep the caption
-                // button backgrounds clear at rest and give their glyphs an
-                // explicit theme-appropriate contrast in both focus states.
-                const bool dark = mode == kAppearanceDark ||
-                    (mode == kAppearanceSystem && state->shellRoot &&
-                        state->shellRoot.ActualTheme() == x::ElementTheme::Dark);
-                auto colorReference = [](winrt::Windows::UI::Color color) {
-                    return winrt::box_value(color)
-                        .as<winrt::Windows::Foundation::IReference<winrt::Windows::UI::Color>>();
-                };
-                const auto clear = colorReference({ 0, 0, 0, 0 });
-                state->appWindowTitleBar.ButtonBackgroundColor(clear);
-                state->appWindowTitleBar.ButtonInactiveBackgroundColor(clear);
-                state->appWindowTitleBar.ButtonForegroundColor(colorReference(
-                    dark ? winrt::Windows::UI::Color{ 255, 255, 255, 255 }
-                         : winrt::Windows::UI::Color{ 255, 24, 24, 24 }));
-                state->appWindowTitleBar.ButtonInactiveForegroundColor(colorReference(
-                    dark ? winrt::Windows::UI::Color{ 255, 160, 160, 160 }
-                         : winrt::Windows::UI::Color{ 255, 120, 120, 120 }));
+                // Keep the system caption controls under Windows' default
+                // rendering. The settings page only selects the title-bar
+                // theme; it does not override caption-button colors.
             }
             catch (...)
             {
@@ -1114,8 +1128,8 @@ namespace
             controls::InfoBarSeverity::Informational,
             Localized(L"Start on sign-in is off in Windows", L"Windows \u5074\u3067\u81ea\u52d5\u8d77\u52d5\u304c\u30aa\u30d5\u3067\u3059"),
             Localized(
-                L"Windows has disabled startup for Shazam. Change it in Windows Startup settings.",
-                L"Windows \u5074\u3067 Shazam \u306e\u81ea\u52d5\u8d77\u52d5\u304c\u7121\u52b9\u3067\u3059\u3002Windows \u306e\u30b9\u30bf\u30fc\u30c8\u30a2\u30c3\u30d7\u8a2d\u5b9a\u304b\u3089\u5909\u66f4\u3057\u3066\u304f\u3060\u3055\u3044."));
+                L"Windows has disabled startup for OpenShazam. Change it in Windows Startup settings.",
+                L"Windows \u5074\u3067 OpenShazam \u306e\u81ea\u52d5\u8d77\u52d5\u304c\u7121\u52b9\u3067\u3059\u3002Windows \u306e\u30b9\u30bf\u30fc\u30c8\u30a2\u30c3\u30d7\u8a2d\u5b9a\u304b\u3089\u5909\u66f4\u3057\u3066\u304f\u3060\u3055\u3044."));
 
     }
 
@@ -1173,7 +1187,98 @@ namespace
         dispatch::DispatcherQueueController queue{ nullptr };
         x::Application app{ nullptr };
         bool ownsQueue{};
+        bool maximized{};
+        bool revealPending{};
+        bool renderingSubscribed{};
+        bool ownerHiddenForReveal{};
+        winrt::event_token renderingToken{};
         std::shared_ptr<SettingsState> state;
+
+        void PlaceOnOwnerMonitor()
+        {
+            if (!hwnd || !owner || !::IsWindow(owner)) return;
+            const auto monitor = ::MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO info{ sizeof(info) };
+            if (!monitor || !::GetMonitorInfoW(monitor, &info)) return;
+            auto dpi = ::GetDpiForWindow(owner);
+            if (dpi < 96) dpi = 96;
+            const int availableWidth = static_cast<int>(info.rcWork.right - info.rcWork.left);
+            const int availableHeight = static_cast<int>(info.rcWork.bottom - info.rcWork.top);
+            const auto width = std::min(::MulDiv(kWidthDips, dpi, 96), availableWidth);
+            const auto height = std::min(::MulDiv(kHeightDips, dpi, 96), availableHeight);
+            const auto x = info.rcWork.left + (availableWidth - width) / 2;
+            const auto y = info.rcWork.top + (availableHeight - height) / 2;
+            ::SetWindowPos(hwnd, nullptr, x, y, width, height,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+
+        void RemoveRenderingSubscriptionNoThrow() noexcept
+        {
+            if (!renderingSubscribed) return;
+            renderingSubscribed = false;
+            try { media::CompositionTarget::Rendering(renderingToken); }
+            catch (...) { }
+        }
+
+        void CompleteFirstFrameRevealNoThrow() noexcept
+        {
+            if (!revealPending || !hwnd) return;
+            RemoveRenderingSubscriptionNoThrow();
+
+            // The popup and Settings window are revealed as one transition:
+            // remove the popup first, then lift DWM's cloak on Settings.
+            if (!ownerHiddenForReveal && owner && ::IsWindow(owner))
+            {
+                ::ShowWindow(owner, SW_HIDE);
+                ::PostMessageW(owner, WM_SETTINGS_PRESENTED_TO_OWNER, 0, 0);
+                ownerHiddenForReveal = true;
+            }
+            const BOOL uncloaked = FALSE;
+            const auto result = ::DwmSetWindowAttribute(
+                hwnd, DWMWA_CLOAK, &uncloaked, sizeof(uncloaked));
+            if (FAILED(result))
+            {
+                // A temporary DWM error must not leave the window permanently
+                // cloaked. Retry until Windows accepts the explicit uncloaking.
+                if (!::SetTimer(hwnd, kFirstFrameFallbackTimer, 100, nullptr))
+                    ::PostMessageW(hwnd, WM_SETTINGS_FIRST_FRAME_TIMEOUT, 0, 0);
+                return;
+            }
+            revealPending = false;
+            ::KillTimer(hwnd, kFirstFrameFallbackTimer);
+        }
+
+        void BeginFirstFrameReveal()
+        {
+            if (revealPending) return;
+            BOOL cloaked = TRUE;
+            const auto cloakResult = ::DwmSetWindowAttribute(
+                hwnd, DWMWA_CLOAK, &cloaked, sizeof(cloaked));
+            if (FAILED(cloakResult)) winrt::throw_hresult(cloakResult);
+
+            revealPending = true;
+            ownerHiddenForReveal = false;
+            try
+            {
+                renderingToken = media::CompositionTarget::Rendering(
+                    [this](auto const&, auto const&) {
+                        CompleteFirstFrameRevealNoThrow();
+                    });
+                renderingSubscribed = true;
+            }
+            catch (...)
+            {
+                // The timer below still guarantees that a cloaked window is
+                // eventually made visible if XAML cannot publish Rendering.
+            }
+            if (!::SetTimer(hwnd, kFirstFrameFallbackTimer,
+                    kFirstFrameFallbackDelayMs, nullptr))
+            {
+                // Preserve the reveal guarantee even if USER32 cannot allocate
+                // a timer for this window.
+                ::PostMessageW(hwnd, WM_SETTINGS_FIRST_FRAME_TIMEOUT, 0, 0);
+            }
+        }
 
         void Initialize(HWND parent, uint32_t languageId)
         {
@@ -1236,6 +1341,11 @@ namespace
                     state->appWindowTitleBar.ExtendsContentIntoTitleBar(true);
                     state->appWindowTitleBar.PreferredHeightOption(
                         winrt::Microsoft::UI::Windowing::TitleBarHeightOption::Tall);
+                    const winrt::Windows::UI::Color transparent{ 0, 0, 0, 0 };
+                    state->appWindowTitleBar.ButtonBackgroundColor(transparent);
+                    state->appWindowTitleBar.ButtonInactiveBackgroundColor(transparent);
+                    state->appWindowTitleBar.ButtonHoverBackgroundColor(transparent);
+                    state->appWindowTitleBar.ButtonPressedBackgroundColor(transparent);
                     state->customTitleBarActive = true;
                 }
             }
@@ -1339,8 +1449,8 @@ namespace
             controls::TextBlock startupDescription;
             state->startupDescription = startupDescription;
             auto startupDescriptionText = Localized(
-                L"Start Shazam every time Windows starts",
-                L"Windowsを起動するたびにShazamアプリも起動");
+                L"Start OpenShazam every time Windows starts",
+                L"Windowsを起動するたびにOpenShazamを起動");
             startupDescription.Text(startupDescriptionText);
             startupDescription.FontSize(12.0);
             startupDescription.TextWrapping(x::TextWrapping::Wrap);
@@ -2084,11 +2194,17 @@ namespace
                     ? winrt::unbox_value_or<int32_t>(selected.Tag(), 0)
                     : 0;
                 const bool showHistory = !showSettings && page == 1;
+                state->selectedPage = page;
                 state->settingsViewer.Visibility(showHistory
                     ? x::Visibility::Collapsed : x::Visibility::Visible);
                 state->historyViewer.Visibility(showHistory
                     ? x::Visibility::Visible : x::Visibility::Collapsed);
-                if (showHistory) RefreshHistoryNoThrow(state);
+                if (showHistory)
+                {
+                    RefreshHistoryNoThrow(state);
+                    state->historyViewer.UpdateLayout();
+                    state->historyItems.UpdateLayout();
+                }
             });
             state->navigation.BackRequested([weak](auto const&, auto const&) {
                 if (auto state = weak.lock(); state && state->alive)
@@ -2146,6 +2262,13 @@ namespace
             uint32_t languageId)
         {
             if (!hwnd) return;
+            const bool wasVisible = ::IsWindowVisible(hwnd) != FALSE;
+            if (wasVisible)
+            {
+                if (::IsZoomed(hwnd)) maximized = true;
+                else if (!::IsIconic(hwnd)) maximized = false;
+            }
+            const bool shouldMaximize = maximized;
             if (state)
             {
                 SetSettingsFailureStage(L"apply Settings language and appearance");
@@ -2162,9 +2285,16 @@ namespace
                 state->shortcutKey = shortcutKey;
                 state->shortcutButton.Content(winrt::box_value(FormatShortcut(
                     state->shortcutModifiers, state->shortcutKey)));
+                // The gear is a Settings command, so it always returns this
+                // reusable host to the Settings destination, including when
+                // the host is already visible on History.
+                state->navigation.SelectedItem(state->navigation.SettingsItem());
             }
+            BeginFirstFrameReveal();
+            if (shouldMaximize) ::ShowWindow(hwnd, SW_RESTORE);
+            PlaceOnOwnerMonitor();
             SetSettingsFailureStage(L"show the Settings window");
-            ::ShowWindow(hwnd, SW_SHOWNORMAL);
+            ::ShowWindow(hwnd, shouldMaximize ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
             // The island is initially measured while its host HWND is hidden.
             // Reapply its native site bounds after the parent becomes visible.
             Layout();
@@ -2193,6 +2323,18 @@ namespace
         {
             try
             {
+                if (hwnd)
+                {
+                    ::KillTimer(hwnd, kFirstFrameFallbackTimer);
+                    RemoveRenderingSubscriptionNoThrow();
+                    if (revealPending)
+                    {
+                        const BOOL uncloaked = FALSE;
+                        ::DwmSetWindowAttribute(
+                            hwnd, DWMWA_CLOAK, &uncloaked, sizeof(uncloaked));
+                        revealPending = false;
+                    }
+                }
                 if (state) EndShortcutCaptureNoThrow(state);
                 if (state) state->alive = false;
                 if (island) island.Close();
@@ -2215,6 +2357,17 @@ namespace
             auto* host = g_active;
             switch (msg)
             {
+            case WM_SETTINGS_FIRST_FRAME_TIMEOUT:
+                if (host && host->hwnd == h)
+                    host->CompleteFirstFrameRevealNoThrow();
+                return 0;
+            case WM_TIMER:
+                if (host && host->hwnd == h && wp == kFirstFrameFallbackTimer)
+                {
+                    host->CompleteFirstFrameRevealNoThrow();
+                    return 0;
+                }
+                return ::DefWindowProcW(h, msg, wp, lp);
             case WM_GETMINMAXINFO:
                 if (lp)
                 {
@@ -2242,7 +2395,12 @@ namespace
                 }
                 return 0;
             case WM_SIZE:
-                if (host && host->hwnd == h) host->Layout();
+                if (host && host->hwnd == h)
+                {
+                    if (wp == SIZE_MAXIMIZED) host->maximized = true;
+                    else if (wp == SIZE_RESTORED) host->maximized = false;
+                    host->Layout();
+                }
                 return 0;
             case WM_DPICHANGED:
                 if (lp)
@@ -2266,7 +2424,11 @@ namespace
                 return ::DefWindowProcW(h, msg, wp, lp);
             case WM_CLOSE:
                 if (host && host->hwnd == h)
+                {
                     EndShortcutCaptureNoThrow(host->state);
+                    if (::IsZoomed(h)) host->maximized = true;
+                    else if (!::IsIconic(h)) host->maximized = false;
+                }
                 // The tray popup is normally hidden while Settings is open.
                 // If it was reopened separately, restore its activation on close.
                 if (host && host->hwnd == h && host->owner &&
@@ -2328,6 +2490,35 @@ OpenShazamSettingsGetLastFailureStage() noexcept
     return g_settingsFailureStage;
 }
 
+extern "C" __declspec(dllexport) void __stdcall
+OpenShazamSettingsGetHistoryDiagnostics(OpenShazamHistoryDiagnostics* diagnostics) noexcept
+{
+    if (!diagnostics) return;
+    auto state = g_settings ? g_settings->state : nullptr;
+    diagnostics->snapshotCount = state ? state->historySnapshot.size() : 0;
+    diagnostics->renderedCount = state ? state->historyRenderedCount : 0;
+    diagnostics->selectedPage = state ? state->selectedPage : 0;
+    diagnostics->refreshError = state ? state->historyRefreshError : E_FAIL;
+    diagnostics->historyVisible = 0;
+    diagnostics->historyViewerWidth = 0.0;
+    diagnostics->historyViewerHeight = 0.0;
+    diagnostics->historyItemsWidth = 0.0;
+    diagnostics->historyItemsHeight = 0.0;
+    try
+    {
+        if (state)
+        {
+            diagnostics->historyVisible =
+                state->historyViewer.Visibility() == x::Visibility::Visible ? 1 : 0;
+            diagnostics->historyViewerWidth = state->historyViewer.ActualWidth();
+            diagnostics->historyViewerHeight = state->historyViewer.ActualHeight();
+            diagnostics->historyItemsWidth = state->historyItems.ActualWidth();
+            diagnostics->historyItemsHeight = state->historyItems.ActualHeight();
+        }
+    }
+    catch (...) { diagnostics->refreshError = E_FAIL; }
+}
+
 extern "C" __declspec(dllexport) void __stdcall OpenShazamSettingsSetHistory(
     OpenShazamHistoryItem const* items, size_t count) noexcept
 {
@@ -2374,6 +2565,25 @@ extern "C" __declspec(dllexport) BOOL __stdcall OpenShazamSettingsPreTranslate(M
 extern "C" __declspec(dllexport) BOOL __stdcall OpenShazamSettingsIsVisible() noexcept
 {
     return g_settings && g_settings->hwnd && ::IsWindowVisible(g_settings->hwnd);
+}
+
+extern "C" __declspec(dllexport) BOOL __stdcall
+OpenShazamSettingsCaptionButtonsAreTransparent() noexcept
+{
+    if (!g_settings || !g_settings->state || !g_settings->state->appWindowTitleBar)
+        return FALSE;
+    try
+    {
+        const auto isTransparent = [](auto const& color) {
+            return color && color.Value().A == 0;
+        };
+        const auto titleBar = g_settings->state->appWindowTitleBar;
+        return isTransparent(titleBar.ButtonBackgroundColor()) &&
+            isTransparent(titleBar.ButtonInactiveBackgroundColor()) &&
+            isTransparent(titleBar.ButtonHoverBackgroundColor()) &&
+            isTransparent(titleBar.ButtonPressedBackgroundColor());
+    }
+    catch (...) { return FALSE; }
 }
 
 extern "C" __declspec(dllexport) void __stdcall OpenShazamSettingsShutdown() noexcept

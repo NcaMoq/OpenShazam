@@ -1228,95 +1228,14 @@ fn run_config_check() -> ExitCode {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn config_request_profile_from_host() -> Result<shazam_http_lab::ConfigRequestProfile, String> {
-    let language = env::var("SHAZAM_CONFIG_LANGUAGE")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(mac_preferred_language)
-        .unwrap_or_else(|| "en".into());
-    let locale = env::var("SHAZAM_CONFIG_LOCALE")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(mac_locale_identifier)
-        .unwrap_or_else(|| "en_US".into());
-    let model = env::var("SHAZAM_CONFIG_MODEL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| command_value("sysctl", &["-n", "hw.model"]))
-        .ok_or_else(|| {
-            "could not read the Mac model (set SHAZAM_CONFIG_MODEL to override)".to_owned()
-        })?;
-    let os_version = env::var("SHAZAM_CONFIG_OS_VERSION")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| command_value("sw_vers", &["-productVersion"]))
-        .ok_or_else(|| {
-            "could not read the macOS version (set SHAZAM_CONFIG_OS_VERSION to override)".to_owned()
-        })?;
-    let os_build = env::var("SHAZAM_CONFIG_OS_BUILD")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| command_value("sw_vers", &["-buildVersion"]))
-        .ok_or_else(|| {
-            "could not read the macOS build (set SHAZAM_CONFIG_OS_BUILD to override)".to_owned()
-        })?;
-    let country = env::var("SHAZAM_CONFIG_COUNTRY")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "-".into());
-
-    Ok(shazam_http_lab::ConfigRequestProfile {
-        country,
-        language,
-        locale,
-        model,
-        os_version,
-        os_build,
-        app_version: "2.11.0".into(),
-    })
-}
-
 #[cfg(windows)]
 fn config_request_profile_from_host() -> Result<shazam_http_lab::ConfigRequestProfile, String> {
     shazam_http_lab::windows_config_request_profile().map_err(|error| error.to_string())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 fn config_request_profile_from_host() -> Result<shazam_http_lab::ConfigRequestProfile, String> {
-    Err("automatic Config profile detection is available only on Windows and macOS".into())
-}
-
-#[cfg(target_os = "macos")]
-fn command_value(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-    (!value.is_empty()).then_some(value)
-}
-
-#[cfg(target_os = "macos")]
-fn mac_preferred_language() -> Option<String> {
-    let raw = command_value("defaults", &["read", "-g", "AppleLanguages"])?;
-    let first = first_quoted_value(&raw)?;
-    let language = first.split(['-', '_']).next()?.trim();
-    (!language.is_empty()).then(|| language.to_owned())
-}
-
-#[cfg(target_os = "macos")]
-fn mac_locale_identifier() -> Option<String> {
-    let raw = command_value("defaults", &["read", "-g", "AppleLocale"])?;
-    let locale = raw.trim().split('.').next()?.replace('-', "_");
-    (!locale.is_empty()).then_some(locale)
-}
-
-#[cfg(target_os = "macos")]
-fn first_quoted_value(value: &str) -> Option<String> {
-    let start = value.find('"')? + 1;
-    let end = start + value[start..].find('"')?;
-    Some(value[start..end].to_owned())
+    Err("automatic Config profile detection is available only on Windows".into())
 }
 
 fn random_uuid_v4() -> io::Result<String> {
