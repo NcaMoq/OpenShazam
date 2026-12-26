@@ -10,14 +10,17 @@ use super::{
     history_sync::{
         invalidate_orphaned_artwork_requests, register_artwork_request, update_settings_history,
     },
-    hovered_history_row_for_cursor, is_offline_failure,
+    hovered_history_row_for_cursor,
+    internal_log::log_internal_error,
+    localized_recognition_error,
     preferences::save_auto_shazam_preference,
     status_text::StatusTextAlternator,
     track_navigation::{refresh_track_page_urls, resolve_page_link_for_generation},
     tray::queue_hidden_match_notification,
+    ui_language,
     update::abort_pending_update_after_cancel_failure,
-    CaptureMode, HistoryMutationEvent, HistoryMutationTransition, MainPhase, ResultCardStage,
-    AUTO_CANDIDATE_DEDUPE_LIMIT, HISTORY_HEIGHT,
+    CaptureMode, HistoryMutationEvent, HistoryMutationTransition, MainPhase, RecognitionErrorText,
+    ResultCardStage, AUTO_CANDIDATE_DEDUPE_LIMIT, HISTORY_HEIGHT, POPUP_HISTORY_LIMIT,
 };
 use crate::{
     ui_model,
@@ -27,8 +30,8 @@ use openshazam::WindowsRecognitionBackend;
 use openshazam_controller::{
     ApplicationController, CommandResultLookup, CommandStatus, NativeAutoUiEvent,
     NativeManualResultStage, NativeManualUiEvent, RecognitionCommand, RecognitionContext,
-    RecognitionEvent, RecognitionEventCategory, RecognitionEventKind, RecognitionSessionSnapshot,
-    SessionEndReason, SessionPhase, TrackCandidate, UiRecognitionEvent,
+    RecognitionErrorKind, RecognitionEvent, RecognitionEventCategory, RecognitionEventKind,
+    RecognitionSessionSnapshot, SessionEndReason, SessionPhase, TrackCandidate, UiRecognitionEvent,
 };
 use std::collections::VecDeque;
 use std::time::{Instant, SystemTime};
@@ -42,9 +45,14 @@ pub(super) fn start_capture(app: &mut AppState, mode: CaptureMode) {
     if app.recognition_controller.is_none() {
         match ApplicationController::spawn(WindowsRecognitionBackend::new(), 16, 64) {
             Ok(controller) => app.recognition_controller = Some(controller),
-            Err(error) => {
+            Err(_error) => {
+                log_internal_error("recognition.controller_start", None);
                 app.phase = MainPhase::Error {
-                    message: format!("Recognition controller failed to start: {error}"),
+                    message: localized_recognition_error(
+                        RecognitionErrorText::Generic,
+                        ui_language(),
+                    )
+                    .to_owned(),
                     entered_at: Instant::now(),
                 };
                 return;
@@ -87,15 +95,77 @@ pub(super) fn start_capture(app: &mut AppState, mode: CaptureMode) {
                 cancel_command_id: None,
                 last_sequence: 0,
                 result_presented: false,
+                pending_terminal_error: None,
             });
             app.phase = MainPhase::Starting { mode, entered_at };
         }
-        Err(error) => {
+        Err(_error) => {
+            log_internal_error("recognition.request_rejected", None);
             app.phase = MainPhase::Error {
-                message: format!("Recognition request was not accepted: {error:?}"),
+                message: localized_recognition_error(RecognitionErrorText::Generic, ui_language())
+                    .to_owned(),
                 entered_at: Instant::now(),
             };
         }
+    }
+}
+
+fn should_defer_auto_error(
+    event_mode: CaptureMode,
+    active_session_mode: Option<CaptureMode>,
+) -> bool {
+    event_mode == CaptureMode::Auto && active_session_mode == Some(CaptureMode::Auto)
+}
+
+fn recognition_error_text(kind: RecognitionErrorKind) -> RecognitionErrorText {
+    match kind {
+        RecognitionErrorKind::Capture => RecognitionErrorText::Capture,
+        RecognitionErrorKind::Transport | RecognitionErrorKind::Offline => {
+            RecognitionErrorText::Network
+        }
+        RecognitionErrorKind::Signature
+        | RecognitionErrorKind::Configuration
+        | RecognitionErrorKind::Internal => RecognitionErrorText::Generic,
+    }
+}
+
+fn recognition_error_log_event(kind: RecognitionErrorKind) -> &'static str {
+    match kind {
+        RecognitionErrorKind::Capture => "recognition.capture_failed",
+        RecognitionErrorKind::Transport => "recognition.transport_failed",
+        RecognitionErrorKind::Offline => "recognition.offline",
+        RecognitionErrorKind::Signature => "recognition.signature_failed",
+        RecognitionErrorKind::Configuration => "recognition.configuration_failed",
+        RecognitionErrorKind::Internal => "recognition.internal_failed",
+    }
+}
+
+fn phase_after_session_end(
+    reason: SessionEndReason,
+    mode: CaptureMode,
+    terminal_error: Option<RecognitionErrorKind>,
+) -> MainPhase {
+    match reason {
+        SessionEndReason::NoMatch => MainPhase::NoMatch {
+            entered_at: Instant::now(),
+            returned_to_ready_at: None,
+        },
+        SessionEndReason::TimedOut => MainPhase::Timeout {
+            mode,
+            entered_at: Instant::now(),
+        },
+        SessionEndReason::Failed if terminal_error == Some(RecognitionErrorKind::Offline) => {
+            MainPhase::Offline {
+                entered_at: Instant::now(),
+                returned_to_ready_at: None,
+            }
+        }
+        SessionEndReason::Failed => MainPhase::Error {
+            message: localized_recognition_error(RecognitionErrorText::Generic, ui_language())
+                .to_owned(),
+            entered_at: Instant::now(),
+        },
+        _ => MainPhase::Ready,
     }
 }
 pub(super) fn request_capture_cancel(
@@ -132,8 +202,11 @@ pub(super) fn request_capture_cancel(
 }
 
 pub(super) fn cancel_capture(app: &mut AppState) {
-    if let Err(error) = request_capture_cancel(app, true) {
-        app.message = Some(error);
+    if request_capture_cancel(app, true).is_err() {
+        log_internal_error("recognition.cancel_rejected", None);
+        app.message = Some(
+            localized_recognition_error(RecognitionErrorText::Cancel, ui_language()).to_owned(),
+        );
     }
 }
 
@@ -161,8 +234,8 @@ pub(super) fn set_auto_recognition_context(app: &mut AppState, context: Recognit
                 active.context = Some(context);
             }
         }
-        Err(error) => {
-            eprintln!("OpenShazam could not update Auto Shazam context: {error:?}");
+        Err(_error) => {
+            log_internal_error("recognition.auto_context_update_failed", None);
         }
     }
 }
@@ -187,10 +260,15 @@ pub(super) fn poll_recognition_events(app: &mut AppState) -> bool {
                 }
                 _ => None,
             };
-            if let Some(reason) = failure {
+            if failure.is_some() {
+                log_internal_error("recognition.start_failed", None);
                 app.recognition_session = None;
                 app.phase = MainPhase::Error {
-                    message: format!("Recognition did not start: {reason}"),
+                    message: localized_recognition_error(
+                        RecognitionErrorText::Generic,
+                        ui_language(),
+                    )
+                    .to_owned(),
                     entered_at: Instant::now(),
                 };
                 return true;
@@ -207,10 +285,14 @@ pub(super) fn poll_recognition_events(app: &mut AppState) -> bool {
                     _ => None,
                 };
                 if let Some(reason) = failure {
+                    log_internal_error("recognition.cancel_failed", None);
                     if let Some(current) = app.recognition_session.as_mut() {
                         current.cancel_command_id = None;
                     }
-                    app.message = Some(format!("Cancel request failed: {reason}"));
+                    app.message = Some(
+                        localized_recognition_error(RecognitionErrorText::Cancel, ui_language())
+                            .to_owned(),
+                    );
                     let snapshot = controller.events.snapshot();
                     let _ = reconcile_controller_snapshot(app, &snapshot);
                     abort_pending_update_after_cancel_failure(app, &reason);
@@ -337,16 +419,31 @@ fn apply_recognition_event(app: &mut AppState, event: RecognitionEvent, mode: Ca
             };
             true
         }
-        RecognitionEventKind::RecognitionError { message, .. } => {
+        RecognitionEventKind::RecognitionError { kind, message: _ } => {
+            log_internal_error(recognition_error_log_event(kind), None);
+            if should_defer_auto_error(mode, app.recognition_session.map(|session| session.mode)) {
+                if let Some(session) = app
+                    .recognition_session
+                    .as_mut()
+                    .filter(|session| session.mode == CaptureMode::Auto)
+                {
+                    session.pending_terminal_error = Some(kind);
+                    return false;
+                }
+            }
             let entered_at = Instant::now();
-            app.phase = if is_offline_failure(&message) {
+            app.phase = if kind == RecognitionErrorKind::Offline {
                 MainPhase::Offline {
                     entered_at,
                     returned_to_ready_at: None,
                 }
             } else {
                 MainPhase::Error {
-                    message,
+                    message: localized_recognition_error(
+                        recognition_error_text(kind),
+                        ui_language(),
+                    )
+                    .to_owned(),
                     entered_at,
                 }
             };
@@ -502,33 +599,30 @@ fn reconcile_session_snapshot(app: &mut AppState, session: &RecognitionSessionSn
         }
         SessionPhase::Faulted => {
             app.recognition_session = None;
+            log_internal_error("recognition.session_faulted", None);
             app.phase = MainPhase::Error {
-                message: "Recognition session failed and its resources may not have been released"
+                message: localized_recognition_error(RecognitionErrorText::Generic, ui_language())
                     .to_owned(),
                 entered_at: Instant::now(),
             };
             changed = true;
         }
         SessionPhase::Ended(reason) => {
+            let pending_terminal_error = app
+                .recognition_session
+                .filter(|current| current.ticket.session_id == session.session_id)
+                .and_then(|current| current.pending_terminal_error);
             app.recognition_session = None;
             if !matches!(
                 app.phase,
                 MainPhase::Matched { .. }
                     | MainPhase::NoMatch { .. }
+                    | MainPhase::Offline { .. }
                     | MainPhase::Timeout { .. }
                     | MainPhase::Error { .. }
             ) {
-                app.phase = match reason {
-                    SessionEndReason::NoMatch => MainPhase::NoMatch {
-                        entered_at: Instant::now(),
-                        returned_to_ready_at: None,
-                    },
-                    SessionEndReason::TimedOut => MainPhase::Timeout {
-                        mode: ui_session.mode,
-                        entered_at: Instant::now(),
-                    },
-                    _ => MainPhase::Ready,
-                };
+                app.phase =
+                    phase_after_session_end(reason, ui_session.mode, pending_terminal_error);
             }
             changed = true;
         }
@@ -655,15 +749,7 @@ fn record_controller_track(
         resolve_page_link_for_generation(config_generation, &app.ui_configs, track_key.as_deref());
     let page_url = page_link.as_ref().ok().cloned();
     if let Err(reason) = page_link {
-        let config = config_generation.and_then(|generation| app.ui_configs.get(&generation));
-        eprintln!(
-            "OpenShazam Shazam page link unavailable: config_generation={}, config_snapshot={}, webtrackurl={}, track_key={}, reason={}",
-            config_generation.is_some(),
-            config.is_some(),
-            config.is_some_and(|config| config.web_track_url_template.is_some()),
-            track_key.is_some(),
-            reason.as_str(),
-        );
+        log_internal_error(reason.as_str(), None);
     }
     let (recognized_at_utc, timestamp_source) =
         resolve_history_timestamp(event_time_utc, SystemTime::now());
@@ -701,8 +787,9 @@ fn record_controller_track(
     let artwork_request = register_artwork_request(app, &track);
     let previous_count = app.history.len();
     let previous_scroll_offset = app.scroll_offset;
+    app.all_history.insert(0, track.clone());
     app.history.insert(0, track.clone());
-    app.history.truncate(40);
+    app.history.truncate(POPUP_HISTORY_LIMIT);
     update_settings_history(app);
     let (next_scroll_offset, animate_insert) = history_offset_after_insert(
         previous_scroll_offset,
@@ -734,4 +821,44 @@ fn record_controller_track(
         }
     }
     track
+}
+
+#[cfg(test)]
+mod error_state_tests {
+    use super::{phase_after_session_end, should_defer_auto_error};
+    use crate::windows_ui::CaptureMode;
+    use openshazam_controller::{RecognitionErrorKind, SessionEndReason};
+
+    #[test]
+    fn auto_errors_are_deferred_only_while_an_auto_session_is_active() {
+        assert!(should_defer_auto_error(
+            CaptureMode::Auto,
+            Some(CaptureMode::Auto)
+        ));
+        assert!(!should_defer_auto_error(
+            CaptureMode::Auto,
+            Some(CaptureMode::Manual)
+        ));
+        assert!(!should_defer_auto_error(CaptureMode::Auto, None));
+        assert!(!should_defer_auto_error(
+            CaptureMode::Manual,
+            Some(CaptureMode::Auto)
+        ));
+    }
+
+    #[test]
+    fn offline_terminal_error_is_not_replaced_by_ready() {
+        assert!(matches!(
+            phase_after_session_end(
+                SessionEndReason::Failed,
+                CaptureMode::Auto,
+                Some(RecognitionErrorKind::Offline)
+            ),
+            crate::windows_ui::MainPhase::Offline { .. }
+        ));
+        assert!(matches!(
+            phase_after_session_end(SessionEndReason::Failed, CaptureMode::Auto, None),
+            crate::windows_ui::MainPhase::Error { .. }
+        ));
+    }
 }

@@ -4,15 +4,15 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use super::artwork_network::{
-    curl_artwork_request, curl_resolve_entry, is_public_artwork_address,
-    resolve_public_artwork_addresses_with_timeout, resource_host_port,
-    supported_artwork_content_type, valid_https_resource_url, ARTWORK_FETCH_TIMEOUT,
-    MAX_ARTWORK_REDIRECTS,
+    is_public_artwork_address, resolve_public_artwork_addresses_with_timeout, resource_host_port,
+    supported_artwork_content_type, valid_https_resource_url, winhttp_artwork_request,
+    ARTWORK_FETCH_TIMEOUT, MAX_ARTWORK_REDIRECTS,
 };
+use super::internal_log::log_internal_failure;
 use super::{
     ArtworkPixels, ArtworkReady, ArtworkRequest, ArtworkRequestIdentity, ArtworkSource,
     WM_ARTWORK_LOAD_FINISHED, WM_ARTWORK_READY,
@@ -30,7 +30,7 @@ use windows::Win32::{
 };
 
 // A request may run standard and high-quality downloads in parallel. Keep
-// rapid history scrolling from spawning an unbounded number of curl processes,
+// rapid history scrolling from spawning an unbounded number of WinHTTP workers,
 // while reserving one group for the newest recognition result.
 const MAX_ACTIVE_ARTWORK_LOADS: usize = 4;
 const MAX_ACTIVE_HISTORY_ARTWORK_LOADS: usize = MAX_ACTIVE_ARTWORK_LOADS - 1;
@@ -161,7 +161,7 @@ fn start_artwork_load_with_limit(
     match spawned {
         Ok(_) => true,
         Err(error) => {
-            eprintln!("OpenShazam could not start an artwork worker: {error}");
+            log_internal_failure("artwork.worker_start_failed", &error);
             false
         }
     }
@@ -181,12 +181,36 @@ fn fetch_and_decode_artwork(url: &str) -> Result<ArtworkPixels, String> {
             return Err("artwork download timed out".to_owned());
         }
         let addresses = resolve_public_artwork_addresses_with_timeout(&host, port, remaining)?;
-        let resolve = curl_resolve_entry(&host, port, &addresses);
-        let remaining = ARTWORK_FETCH_TIMEOUT.saturating_sub(started_at.elapsed());
-        if remaining.is_zero() {
-            return Err("artwork download timed out".to_owned());
+        let mut response = None;
+        let mut last_error = "artwork download failed".to_owned();
+        for (index, address) in addresses.iter().copied().enumerate() {
+            let remaining = ARTWORK_FETCH_TIMEOUT.saturating_sub(started_at.elapsed());
+            if remaining.is_zero() {
+                return Err("artwork download timed out".to_owned());
+            }
+            let remaining_addresses = (addresses.len() - index) as u128;
+            let attempt_timeout = Duration::from_millis(
+                (remaining.as_millis() / remaining_addresses)
+                    .max(1)
+                    .min(u128::from(u64::MAX)) as u64,
+            );
+            match winhttp_artwork_request(&current_url, address, attempt_timeout) {
+                Ok(candidate)
+                    if addresses.contains(&candidate.remote_ip)
+                        && is_public_artwork_address(candidate.remote_ip) =>
+                {
+                    response = Some(candidate);
+                    break;
+                }
+                Ok(_) => {
+                    return Err(
+                        "artwork connection did not use its validated public address".to_owned(),
+                    );
+                }
+                Err(error) => last_error = error,
+            }
         }
-        let response = curl_artwork_request(&current_url, resolve.as_deref(), remaining)?;
+        let response = response.ok_or(last_error)?;
         if !addresses.contains(&response.remote_ip)
             || !is_public_artwork_address(response.remote_ip)
         {
@@ -348,6 +372,18 @@ mod tests {
         MAX_ACTIVE_HISTORY_ARTWORK_LOADS, MAX_ARTWORK_REDIRECTS,
     };
     use crate::windows_ui::ArtworkPixels;
+
+    #[test]
+    #[ignore = "requires live HTTPS and image decoding"]
+    fn live_pinned_winhttp_artwork_keeps_hostname_tls_and_peer_ip_verification() {
+        let artwork = super::fetch_and_decode_artwork(
+            "https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png",
+        )
+        .unwrap();
+        assert!(artwork.width > 0);
+        assert!(artwork.height > 0);
+        assert!(!artwork.bgra.is_empty());
+    }
 
     #[test]
     fn artwork_com_guard_releases_its_thread_apartment_initialization() {

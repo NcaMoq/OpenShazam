@@ -1,7 +1,8 @@
-//! Reference implementation of the Mac resample_stream dispatch.
+//! OpenShazam's Rust implementation of the resampling stage reverse-engineered
+//! from Shazam for macOS.
 //!
-//! The FIR coefficients are numeric constants generated from the inspected
-//! arm64 tables. The implementation mirrors the native ring, phase, and
+//! The FIR coefficients are numeric constants recovered from the inspected
+//! arm64 tables. The implementation mirrors the reference ring, phase, and
 //! decimation counters; vDSP is replaced by an explicit Rust f32 reduction.
 
 use super::resampler_tables::{

@@ -124,10 +124,11 @@ pub enum RecognitionCommand {
     Shutdown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecognitionErrorKind {
     Capture,
     Transport,
+    Offline,
     Signature,
     Configuration,
     Internal,
@@ -2244,6 +2245,33 @@ mod tests {
             .session_id;
         next_event(&controller);
         let emitter = session_emitter(&emitters, auto);
+        emitter
+            .emit(
+                Some(auto),
+                Some(RecognitionMode::Auto),
+                RecognitionEventKind::RecognitionError {
+                    kind: RecognitionErrorKind::Offline,
+                    message: "HTTPS request failed".into(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            next_event(&controller).kind,
+            RecognitionEventKind::RecognitionError {
+                kind: RecognitionErrorKind::Offline,
+                ..
+            }
+        ));
+        assert_eq!(
+            controller
+                .events
+                .snapshot()
+                .active_session
+                .as_ref()
+                .unwrap()
+                .phase,
+            SessionPhase::Running
+        );
         emitter
             .emit(
                 Some(auto),
