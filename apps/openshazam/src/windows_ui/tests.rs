@@ -18,12 +18,13 @@ use super::{
     history_transition_requires_d2d_frame, inverse_circle_clip_radii, is_tray_activation_event,
     native_icon_layout, no_match_icon_rect, page_url_for_display_id, phase_animation_state,
     phase_needs_frame_at, phase_needs_timeout, point_in_rect, popup_base_color,
-    popup_history_tracks, resolve_page_link, resolve_page_link_checked,
-    resolve_page_link_for_generation, result_artwork_rect, result_card_link_hit,
-    result_details_rects, result_gradient_colors, result_header_hit_test_contains,
-    result_header_visible_height, result_overlay_child_offset, result_overlay_failure_matches,
-    result_overlay_intersects_header, result_panel_draw_top, result_panel_top_at,
-    settings_button_hit, should_defer_hide_for_tray_activation, should_hide_popup_on_deactivation,
+    popup_dismissal_suppressed_by_settings, popup_history_tracks, resolve_page_link,
+    resolve_page_link_checked, resolve_page_link_for_generation, result_artwork_rect,
+    result_card_link_hit, result_details_rects, result_gradient_colors,
+    result_header_hit_test_contains, result_header_visible_height, result_overlay_child_offset,
+    result_overlay_failure_matches, result_overlay_intersects_header, result_panel_draw_top,
+    result_panel_top_at, settings_button_hit, settings_click_completed,
+    should_defer_hide_for_tray_activation, should_hide_popup_on_deactivation,
     should_replace_cached_artwork, should_start_startup_logo, status_text_snapshot,
     theme_from_foreground_rgb, tray_menu_action, ui_icon_row_stride, ui_model, valid_page_template,
     visible_history_row_hit, ArrowEdge, ArtworkPixels, ArtworkRequest, ArtworkRequestIdentity,
@@ -342,6 +343,28 @@ fn popup_activation_handoff_does_not_close_on_its_initial_focus_loss() {
         None,
         grace_until + Duration::from_secs(1)
     ));
+}
+
+#[test]
+fn settings_only_suppresses_popup_dismissal_while_the_window_is_opening() {
+    let now = Instant::now();
+    assert!(popup_dismissal_suppressed_by_settings(true));
+    assert!(!popup_dismissal_suppressed_by_settings(false));
+    assert!(should_hide_popup_on_deactivation(
+        true,
+        true,
+        !popup_dismissal_suppressed_by_settings(false),
+        None,
+        now,
+    ));
+}
+
+#[test]
+fn settings_gear_requires_press_and_release_inside_the_gear() {
+    assert!(settings_click_completed(true, true));
+    assert!(!settings_click_completed(true, false));
+    assert!(!settings_click_completed(false, true));
+    assert!(!settings_click_completed(false, false));
 }
 
 #[test]

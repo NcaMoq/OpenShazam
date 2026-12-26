@@ -72,6 +72,13 @@ pub(super) fn settings_button_hit(
     (available && point_in_rect(x, y, settings_hit)).then_some(MainHit::Settings)
 }
 
+pub(super) fn settings_click_completed(
+    pressed_on_settings: bool,
+    released_on_settings: bool,
+) -> bool {
+    pressed_on_settings && released_on_settings
+}
+
 pub(super) fn main_hit_test(app: &AppState, x: f32, y: f32, body_top: f32) -> MainHit {
     let icons = native_icon_layout(body_top, app.arrow_edge);
     let now = Instant::now();

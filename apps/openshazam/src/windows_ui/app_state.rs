@@ -110,6 +110,7 @@ pub(super) struct AppState {
     pub(super) arrow_edge: ArrowEdge,
     pub(super) arrow_center: f32,
     pub(super) mouse_down_center: bool,
+    pub(super) mouse_down_settings: bool,
     pub(super) long_press_consumed: bool,
     pub(super) single_click_pending: bool,
     pub(super) recognition_controller: Option<ApplicationController>,

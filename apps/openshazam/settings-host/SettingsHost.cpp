@@ -1,6 +1,7 @@
 // WinUI 3 Settings XAML Island hosted IN the native Rust/Win32 process.
 // No second recognition controller, process, webview, or legacy Win32 settings UI.
 #include "pch.h"
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <algorithm>
 #include <cstddef>
@@ -100,6 +101,8 @@ namespace
     constexpr UINT WM_LANGUAGE_CHANGED = WM_APP + 0x4c;
     constexpr UINT WM_UPDATE_AUTO_CHANGED = WM_APP + 0x4f;
     constexpr UINT WM_UPDATE_ACTION = WM_APP + 0x50;
+    constexpr UINT WM_SETTINGS_PRESENTED_TO_OWNER = WM_APP + 0x51;
+    constexpr UINT WM_SETTINGS_FIRST_FRAME_TIMEOUT = WM_APP + 0x5a;
     constexpr uint32_t kAppearanceSystem = 0;
     constexpr uint32_t kAppearanceLight = 1;
     constexpr uint32_t kAppearanceDark = 2;
@@ -116,6 +119,8 @@ namespace
     constexpr double kStartupControlGroupWidthDips = 94.0;
     constexpr int kWidthDips = 1040;
     constexpr int kHeightDips = 680;
+    constexpr UINT_PTR kFirstFrameFallbackTimer = 0x5348;
+    constexpr UINT kFirstFrameFallbackDelayMs = 1200;
     constexpr int kMinimumClientWidthDips = 800;
     constexpr int kMinimumClientHeightDips = 480;
     constexpr wchar_t kStartupRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -1182,7 +1187,98 @@ namespace
         dispatch::DispatcherQueueController queue{ nullptr };
         x::Application app{ nullptr };
         bool ownsQueue{};
+        bool maximized{};
+        bool revealPending{};
+        bool renderingSubscribed{};
+        bool ownerHiddenForReveal{};
+        winrt::event_token renderingToken{};
         std::shared_ptr<SettingsState> state;
+
+        void PlaceOnOwnerMonitor()
+        {
+            if (!hwnd || !owner || !::IsWindow(owner)) return;
+            const auto monitor = ::MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO info{ sizeof(info) };
+            if (!monitor || !::GetMonitorInfoW(monitor, &info)) return;
+            auto dpi = ::GetDpiForWindow(owner);
+            if (dpi < 96) dpi = 96;
+            const int availableWidth = static_cast<int>(info.rcWork.right - info.rcWork.left);
+            const int availableHeight = static_cast<int>(info.rcWork.bottom - info.rcWork.top);
+            const auto width = std::min(::MulDiv(kWidthDips, dpi, 96), availableWidth);
+            const auto height = std::min(::MulDiv(kHeightDips, dpi, 96), availableHeight);
+            const auto x = info.rcWork.left + (availableWidth - width) / 2;
+            const auto y = info.rcWork.top + (availableHeight - height) / 2;
+            ::SetWindowPos(hwnd, nullptr, x, y, width, height,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+
+        void RemoveRenderingSubscriptionNoThrow() noexcept
+        {
+            if (!renderingSubscribed) return;
+            renderingSubscribed = false;
+            try { media::CompositionTarget::Rendering(renderingToken); }
+            catch (...) { }
+        }
+
+        void CompleteFirstFrameRevealNoThrow() noexcept
+        {
+            if (!revealPending || !hwnd) return;
+            RemoveRenderingSubscriptionNoThrow();
+
+            // The popup and Settings window are revealed as one transition:
+            // remove the popup first, then lift DWM's cloak on Settings.
+            if (!ownerHiddenForReveal && owner && ::IsWindow(owner))
+            {
+                ::ShowWindow(owner, SW_HIDE);
+                ::PostMessageW(owner, WM_SETTINGS_PRESENTED_TO_OWNER, 0, 0);
+                ownerHiddenForReveal = true;
+            }
+            const BOOL uncloaked = FALSE;
+            const auto result = ::DwmSetWindowAttribute(
+                hwnd, DWMWA_CLOAK, &uncloaked, sizeof(uncloaked));
+            if (FAILED(result))
+            {
+                // A temporary DWM error must not leave the window permanently
+                // cloaked. Retry until Windows accepts the explicit uncloaking.
+                if (!::SetTimer(hwnd, kFirstFrameFallbackTimer, 100, nullptr))
+                    ::PostMessageW(hwnd, WM_SETTINGS_FIRST_FRAME_TIMEOUT, 0, 0);
+                return;
+            }
+            revealPending = false;
+            ::KillTimer(hwnd, kFirstFrameFallbackTimer);
+        }
+
+        void BeginFirstFrameReveal()
+        {
+            if (revealPending) return;
+            BOOL cloaked = TRUE;
+            const auto cloakResult = ::DwmSetWindowAttribute(
+                hwnd, DWMWA_CLOAK, &cloaked, sizeof(cloaked));
+            if (FAILED(cloakResult)) winrt::throw_hresult(cloakResult);
+
+            revealPending = true;
+            ownerHiddenForReveal = false;
+            try
+            {
+                renderingToken = media::CompositionTarget::Rendering(
+                    [this](auto const&, auto const&) {
+                        CompleteFirstFrameRevealNoThrow();
+                    });
+                renderingSubscribed = true;
+            }
+            catch (...)
+            {
+                // The timer below still guarantees that a cloaked window is
+                // eventually made visible if XAML cannot publish Rendering.
+            }
+            if (!::SetTimer(hwnd, kFirstFrameFallbackTimer,
+                    kFirstFrameFallbackDelayMs, nullptr))
+            {
+                // Preserve the reveal guarantee even if USER32 cannot allocate
+                // a timer for this window.
+                ::PostMessageW(hwnd, WM_SETTINGS_FIRST_FRAME_TIMEOUT, 0, 0);
+            }
+        }
 
         void Initialize(HWND parent, uint32_t languageId)
         {
@@ -1245,6 +1341,11 @@ namespace
                     state->appWindowTitleBar.ExtendsContentIntoTitleBar(true);
                     state->appWindowTitleBar.PreferredHeightOption(
                         winrt::Microsoft::UI::Windowing::TitleBarHeightOption::Tall);
+                    const winrt::Windows::UI::Color transparent{ 0, 0, 0, 0 };
+                    state->appWindowTitleBar.ButtonBackgroundColor(transparent);
+                    state->appWindowTitleBar.ButtonInactiveBackgroundColor(transparent);
+                    state->appWindowTitleBar.ButtonHoverBackgroundColor(transparent);
+                    state->appWindowTitleBar.ButtonPressedBackgroundColor(transparent);
                     state->customTitleBarActive = true;
                 }
             }
@@ -2161,6 +2262,13 @@ namespace
             uint32_t languageId)
         {
             if (!hwnd) return;
+            const bool wasVisible = ::IsWindowVisible(hwnd) != FALSE;
+            if (wasVisible)
+            {
+                if (::IsZoomed(hwnd)) maximized = true;
+                else if (!::IsIconic(hwnd)) maximized = false;
+            }
+            const bool shouldMaximize = maximized;
             if (state)
             {
                 SetSettingsFailureStage(L"apply Settings language and appearance");
@@ -2177,9 +2285,16 @@ namespace
                 state->shortcutKey = shortcutKey;
                 state->shortcutButton.Content(winrt::box_value(FormatShortcut(
                     state->shortcutModifiers, state->shortcutKey)));
+                // The gear is a Settings command, so it always returns this
+                // reusable host to the Settings destination, including when
+                // the host is already visible on History.
+                state->navigation.SelectedItem(state->navigation.SettingsItem());
             }
+            BeginFirstFrameReveal();
+            if (shouldMaximize) ::ShowWindow(hwnd, SW_RESTORE);
+            PlaceOnOwnerMonitor();
             SetSettingsFailureStage(L"show the Settings window");
-            ::ShowWindow(hwnd, SW_SHOWNORMAL);
+            ::ShowWindow(hwnd, shouldMaximize ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
             // The island is initially measured while its host HWND is hidden.
             // Reapply its native site bounds after the parent becomes visible.
             Layout();
@@ -2208,6 +2323,18 @@ namespace
         {
             try
             {
+                if (hwnd)
+                {
+                    ::KillTimer(hwnd, kFirstFrameFallbackTimer);
+                    RemoveRenderingSubscriptionNoThrow();
+                    if (revealPending)
+                    {
+                        const BOOL uncloaked = FALSE;
+                        ::DwmSetWindowAttribute(
+                            hwnd, DWMWA_CLOAK, &uncloaked, sizeof(uncloaked));
+                        revealPending = false;
+                    }
+                }
                 if (state) EndShortcutCaptureNoThrow(state);
                 if (state) state->alive = false;
                 if (island) island.Close();
@@ -2230,6 +2357,17 @@ namespace
             auto* host = g_active;
             switch (msg)
             {
+            case WM_SETTINGS_FIRST_FRAME_TIMEOUT:
+                if (host && host->hwnd == h)
+                    host->CompleteFirstFrameRevealNoThrow();
+                return 0;
+            case WM_TIMER:
+                if (host && host->hwnd == h && wp == kFirstFrameFallbackTimer)
+                {
+                    host->CompleteFirstFrameRevealNoThrow();
+                    return 0;
+                }
+                return ::DefWindowProcW(h, msg, wp, lp);
             case WM_GETMINMAXINFO:
                 if (lp)
                 {
@@ -2257,7 +2395,12 @@ namespace
                 }
                 return 0;
             case WM_SIZE:
-                if (host && host->hwnd == h) host->Layout();
+                if (host && host->hwnd == h)
+                {
+                    if (wp == SIZE_MAXIMIZED) host->maximized = true;
+                    else if (wp == SIZE_RESTORED) host->maximized = false;
+                    host->Layout();
+                }
                 return 0;
             case WM_DPICHANGED:
                 if (lp)
@@ -2281,7 +2424,11 @@ namespace
                 return ::DefWindowProcW(h, msg, wp, lp);
             case WM_CLOSE:
                 if (host && host->hwnd == h)
+                {
                     EndShortcutCaptureNoThrow(host->state);
+                    if (::IsZoomed(h)) host->maximized = true;
+                    else if (!::IsIconic(h)) host->maximized = false;
+                }
                 // The tray popup is normally hidden while Settings is open.
                 // If it was reopened separately, restore its activation on close.
                 if (host && host->hwnd == h && host->owner &&
@@ -2418,6 +2565,25 @@ extern "C" __declspec(dllexport) BOOL __stdcall OpenShazamSettingsPreTranslate(M
 extern "C" __declspec(dllexport) BOOL __stdcall OpenShazamSettingsIsVisible() noexcept
 {
     return g_settings && g_settings->hwnd && ::IsWindowVisible(g_settings->hwnd);
+}
+
+extern "C" __declspec(dllexport) BOOL __stdcall
+OpenShazamSettingsCaptionButtonsAreTransparent() noexcept
+{
+    if (!g_settings || !g_settings->state || !g_settings->state->appWindowTitleBar)
+        return FALSE;
+    try
+    {
+        const auto isTransparent = [](auto const& color) {
+            return color && color.Value().A == 0;
+        };
+        const auto titleBar = g_settings->state->appWindowTitleBar;
+        return isTransparent(titleBar.ButtonBackgroundColor()) &&
+            isTransparent(titleBar.ButtonInactiveBackgroundColor()) &&
+            isTransparent(titleBar.ButtonHoverBackgroundColor()) &&
+            isTransparent(titleBar.ButtonPressedBackgroundColor());
+    }
+    catch (...) { return FALSE; }
 }
 
 extern "C" __declspec(dllexport) void __stdcall OpenShazamSettingsShutdown() noexcept

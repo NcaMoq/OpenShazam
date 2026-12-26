@@ -311,6 +311,7 @@ pub(crate) fn run(start_hidden: bool) -> Result<(), Box<dyn std::error::Error>> 
             arrow_edge: ArrowEdge::Top,
             arrow_center: (CONTENT_WIDTH * 0.5) as f32,
             mouse_down_center: false,
+            mouse_down_settings: false,
             long_press_consumed: false,
             single_click_pending: false,
             recognition_controller: None,

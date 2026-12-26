@@ -43,7 +43,7 @@ mod artwork_state;
 mod hit_testing;
 use hit_testing::{
     clear_history_hover, history_row_index_at, hovered_history_row_for_cursor, main_hit_test,
-    MainHit,
+    settings_click_completed, MainHit,
 };
 #[cfg(test)]
 use hit_testing::{
@@ -310,6 +310,7 @@ const WM_OS_THEME_CHANGED: u32 = WM_APP + 0x44;
 const WM_ARTWORK_READY: u32 = WM_APP + 0x45;
 const WM_ACTIVATE_MAIN_POPUP: u32 = WM_APP + 0x46;
 const WM_OPEN_SETTINGS: u32 = WM_APP + 0x47;
+const WM_SETTINGS_PRESENTED: u32 = WM_APP + 0x51;
 const WM_APPEARANCE_CHANGED: u32 = WM_APP + 0x48;
 const WM_ARTWORK_LOAD_FINISHED: u32 = WM_APP + 0x49;
 const WM_GLOBAL_SHORTCUT_CHANGED: u32 = WM_APP + 0x4a;
@@ -1991,11 +1992,14 @@ fn system_wheel_scroll_lines() -> u32 {
 }
 
 fn no_auxiliary_window_visible(app: &AppState) -> bool {
-    !app.settings_opening
-        && !app
-            .settings_host
-            .as_ref()
-            .is_some_and(|host| host.visible())
+    // Only suppress the popup's initial activation loss while the Settings
+    // window is being created. Once opening completes, clicking elsewhere
+    // dismisses the popup even if Settings remains open.
+    !popup_dismissal_suppressed_by_settings(app.settings_opening)
+}
+
+fn popup_dismissal_suppressed_by_settings(settings_opening: bool) -> bool {
+    settings_opening
 }
 
 fn should_hide_main_after_deactivation(app: &AppState, now: Instant) -> bool {

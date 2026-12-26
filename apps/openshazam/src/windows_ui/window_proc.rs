@@ -18,32 +18,33 @@ use super::{
     restore_tray_icon, resume_auto_shazam_after_update, sample_history_scroll,
     save_auto_update_preference, save_theme_preference, save_ui_language_preference,
     set_global_shortcut_capture_after_wndproc, set_internal_ui_error, set_ui_language,
-    set_update_error, should_hide_main_after_deactivation, should_replace_cached_artwork,
-    should_start_startup_logo, show_main, start_capture, sync_main_timers,
-    system_wheel_scroll_lines, track_tray_context_menu, update_global_shortcut_after_wndproc,
-    update_phase_timers, update_settings_history, update_visible_windows, valid_shazam_page_url,
-    AppState, ArrowEdge, ArtworkLoadFailure, ArtworkReady, ArtworkRequestIdentity, BeginPaint,
-    CaptureMode, DefWindowProcW, DestroyIcon, EndPaint, GetCapture, GetDoubleClickTime,
-    GetDpiForWindow, GetWindowLongPtrW, HistoryScrollAnimation, InvalidateRect, KillTimer, MainHit,
-    MainPhase, PopupWindowPlacement, PostMessageW, PostQuitMessage, ReleaseCapture, Renderer,
-    ScreenToClient, SetCapture, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    ThemePreference, TrackMouseEvent, UiErrorText, UiLanguage, UpdateInstallConfirmationPayload,
-    UpdateStatus, ValidatedWebTrackUrl, WindowKind, CONTENT_WIDTH, GWLP_USERDATA, HISTORY_HEIGHT,
-    HISTORY_SCROLL_TRANSITION, HWND, LONG_PRESS_TIMEOUT_MS, LPARAM, LRESULT, NIN_BALLOONHIDE,
-    NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, PHASE_TICK_MS, POINT, POPUP_ARROW_HEIGHT, RECT,
-    SINGLE_CLICK_TIMEOUT_MS, SUCCESS_SETTLE_TOTAL, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNORMAL, TIMER_ANIMATION, TIMER_DEFERRED_DEACTIVATION_HIDE,
-    TIMER_HISTORY_SCROLL_SETTLE, TIMER_LONG_PRESS, TIMER_PHASE, TIMER_SINGLE_CLICK,
-    TIMER_UPDATE_CHECK, TIMER_UPDATE_COMPLETION, TME_LEAVE, TOP_HEIGHT, TRACKMOUSEEVENT, VK_ESCAPE,
-    WM_ACTIVATE, WM_ACTIVATEAPP, WM_ACTIVATE_MAIN_POPUP, WM_APPEARANCE_CHANGED,
-    WM_APPLY_POPUP_POSITION, WM_APPLY_WINDOW_VISIBILITY, WM_ARTWORK_LOAD_FINISHED,
-    WM_ARTWORK_READY, WM_CAPTURECHANGED, WM_CAPTURE_LOST, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_GLOBAL_SHORTCUT_CAPTURE, WM_GLOBAL_SHORTCUT_CHANGED, WM_HOTKEY, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LANGUAGE_CHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCDESTROY, WM_OPEN_TRACK_PAGE, WM_OS_THEME_CHANGED, WM_PAINT, WM_RBUTTONUP,
-    WM_REFRESH_RENDER_SIZE, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SHOW_INITIAL_POPUP,
-    WM_SIZE, WM_THEMECHANGED, WM_TIMECHANGE, WM_TIMER, WM_TRAYICON_MESSAGE, WM_UPDATE_ACTION,
+    set_update_error, settings_click_completed, should_hide_main_after_deactivation,
+    should_replace_cached_artwork, should_start_startup_logo, show_main, start_capture,
+    sync_main_timers, system_wheel_scroll_lines, track_tray_context_menu,
+    update_global_shortcut_after_wndproc, update_phase_timers, update_settings_history,
+    update_visible_windows, valid_shazam_page_url, AppState, ArrowEdge, ArtworkLoadFailure,
+    ArtworkReady, ArtworkRequestIdentity, BeginPaint, CaptureMode, DefWindowProcW, DestroyIcon,
+    EndPaint, GetCapture, GetDoubleClickTime, GetDpiForWindow, GetWindowLongPtrW,
+    HistoryScrollAnimation, InvalidateRect, KillTimer, MainHit, MainPhase, PopupWindowPlacement,
+    PostMessageW, PostQuitMessage, ReleaseCapture, Renderer, ScreenToClient, SetCapture, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ThemePreference, TrackMouseEvent, UiErrorText,
+    UiLanguage, UpdateInstallConfirmationPayload, UpdateStatus, ValidatedWebTrackUrl, WindowKind,
+    CONTENT_WIDTH, GWLP_USERDATA, HISTORY_HEIGHT, HISTORY_SCROLL_TRANSITION, HWND,
+    LONG_PRESS_TIMEOUT_MS, LPARAM, LRESULT, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT,
+    NIN_BALLOONUSERCLICK, PHASE_TICK_MS, POINT, POPUP_ARROW_HEIGHT, RECT, SINGLE_CLICK_TIMEOUT_MS,
+    SUCCESS_SETTLE_TOTAL, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL,
+    TIMER_ANIMATION, TIMER_DEFERRED_DEACTIVATION_HIDE, TIMER_HISTORY_SCROLL_SETTLE,
+    TIMER_LONG_PRESS, TIMER_PHASE, TIMER_SINGLE_CLICK, TIMER_UPDATE_CHECK, TIMER_UPDATE_COMPLETION,
+    TME_LEAVE, TOP_HEIGHT, TRACKMOUSEEVENT, VK_ESCAPE, WM_ACTIVATE, WM_ACTIVATEAPP,
+    WM_ACTIVATE_MAIN_POPUP, WM_APPEARANCE_CHANGED, WM_APPLY_POPUP_POSITION,
+    WM_APPLY_WINDOW_VISIBILITY, WM_ARTWORK_LOAD_FINISHED, WM_ARTWORK_READY, WM_CAPTURECHANGED,
+    WM_CAPTURE_LOST, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_GLOBAL_SHORTCUT_CAPTURE,
+    WM_GLOBAL_SHORTCUT_CHANGED, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LANGUAGE_CHANGED,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_OPEN_TRACK_PAGE,
+    WM_OS_THEME_CHANGED, WM_PAINT, WM_RBUTTONUP, WM_REFRESH_RENDER_SIZE, WM_SETFOCUS,
+    WM_SETTINGCHANGE, WM_SETTINGS_PRESENTED, WM_SHOWWINDOW, WM_SHOW_INITIAL_POPUP, WM_SIZE,
+    WM_THEMECHANGED, WM_TIMECHANGE, WM_TIMER, WM_TRAYICON_MESSAGE, WM_UPDATE_ACTION,
     WM_UPDATE_AUTO_CHANGED, WM_UPDATE_INSTALL_CONFIRM, WM_UPDATE_WORKER_COMPLETED,
     WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WPARAM,
 };
@@ -693,9 +694,10 @@ pub(super) unsafe extern "system" fn window_proc(
             if let Some(data_ptr) = window_data(hwnd) {
                 if (*data_ptr).kind == WindowKind::Main && GetCapture() != hwnd {
                     let app = &mut *(*data_ptr).app;
-                    if app.mouse_down_center {
+                    if app.mouse_down_center || app.mouse_down_settings {
                         let _ = KillTimer(Some(hwnd), TIMER_LONG_PRESS);
                         app.mouse_down_center = false;
+                        app.mouse_down_settings = false;
                         app.long_press_consumed = false;
                         if app.visible {
                             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -831,6 +833,30 @@ pub(super) unsafe extern "system" fn window_proc(
                     if app_ptr.is_null() {
                         return LRESULT(0);
                     }
+                    if (*app_ptr).mouse_down_settings {
+                        let should_open = {
+                            let app = &mut *app_ptr;
+                            let (x, y) = client_dips(hwnd, lparam);
+                            let body_top = if app.arrow_edge == ArrowEdge::Top {
+                                POPUP_ARROW_HEIGHT as f32
+                            } else {
+                                0.0
+                            };
+                            let released_on_settings =
+                                main_hit_test(app, x, y, body_top) == MainHit::Settings;
+                            app.mouse_down_settings = false;
+                            settings_click_completed(true, released_on_settings)
+                        };
+                        if GetCapture() == hwnd {
+                            let _ = ReleaseCapture();
+                        }
+                        if should_open {
+                            let app = &mut *app_ptr;
+                            process_main_hit(app, MainHit::Settings);
+                            update_visible_windows(app);
+                        }
+                        return LRESULT(0);
+                    }
                     if (*app_ptr).mouse_down_center {
                         prepare_main_button_capture_release(hwnd, &mut *app_ptr);
                         if GetCapture() == hwnd {
@@ -862,16 +888,23 @@ pub(super) unsafe extern "system" fn window_proc(
                     } else {
                         0.0
                     };
-                    let should_capture = {
+                    let hit = main_hit_test(&*app_ptr, x, y, body_top);
+                    let (should_capture, capture_center) = {
                         let app = &mut *app_ptr;
-                        app.mouse_down_center =
-                            main_hit_test(app, x, y, body_top) == MainHit::CenterButton;
+                        app.mouse_down_center = hit == MainHit::CenterButton;
+                        app.mouse_down_settings = hit == MainHit::Settings;
                         app.long_press_consumed = false;
-                        app.mouse_down_center
+                        (
+                            app.mouse_down_center || app.mouse_down_settings,
+                            app.mouse_down_center,
+                        )
                     };
                     if should_capture {
                         let _ = SetCapture(hwnd);
-                        let _ = SetTimer(Some(hwnd), TIMER_LONG_PRESS, LONG_PRESS_TIMEOUT_MS, None);
+                        if capture_center {
+                            let _ =
+                                SetTimer(Some(hwnd), TIMER_LONG_PRESS, LONG_PRESS_TIMEOUT_MS, None);
+                        }
                     }
                     return LRESULT(0);
                 }
@@ -905,6 +938,13 @@ pub(super) unsafe extern "system" fn window_proc(
         let app = &mut *data.app;
 
         match message {
+            WM_SETTINGS_PRESENTED if data.kind == WindowKind::Main => {
+                if app.visible {
+                    hide_main(app);
+                    update_visible_windows(app);
+                }
+                LRESULT(0)
+            }
             WM_UPDATE_WORKER_COMPLETED if data.kind == WindowKind::Main => {
                 drain_update_worker_completions(app);
                 LRESULT(0)
@@ -1239,18 +1279,26 @@ pub(super) unsafe extern "system" fn window_proc(
                 } else {
                     0.0
                 };
-                if main_hit_test(app, x, y, body_top) == MainHit::CenterButton {
+                let hit = main_hit_test(app, x, y, body_top);
+                if hit == MainHit::CenterButton {
                     app.mouse_down_center = true;
+                    app.mouse_down_settings = false;
                     app.long_press_consumed = true;
                     if capture_mode_in_progress(&app.phase) == Some(CaptureMode::Auto) {
                         cancel_capture(app);
                     } else {
                         start_capture(app, CaptureMode::Auto);
                     }
+                } else if hit == MainHit::Settings {
+                    app.mouse_down_center = false;
+                    app.mouse_down_settings = true;
+                    app.long_press_consumed = false;
+                    let _ = SetCapture(hwnd);
                 } else {
                     app.mouse_down_center = false;
+                    app.mouse_down_settings = false;
                     app.long_press_consumed = false;
-                    process_main_hit(app, main_hit_test(app, x, y, body_top));
+                    process_main_hit(app, hit);
                 }
                 update_visible_windows(app);
                 LRESULT(0)
@@ -1265,7 +1313,10 @@ pub(super) unsafe extern "system" fn window_proc(
                     0.0
                 };
                 let hit = main_hit_test(app, x, y, body_top);
-                process_main_hit(app, hit);
+                app.mouse_down_settings = false;
+                if hit != MainHit::Settings {
+                    process_main_hit(app, hit);
+                }
                 update_visible_windows(app);
                 LRESULT(0)
             }
