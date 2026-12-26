@@ -889,15 +889,13 @@ pub(super) unsafe extern "system" fn window_proc(
                         0.0
                     };
                     let hit = main_hit_test(&*app_ptr, x, y, body_top);
-                    let (should_capture, capture_center) = {
+                    let capture_center = hit == MainHit::CenterButton;
+                    let should_capture = {
                         let app = &mut *app_ptr;
                         app.mouse_down_center = hit == MainHit::CenterButton;
                         app.mouse_down_settings = hit == MainHit::Settings;
                         app.long_press_consumed = false;
-                        (
-                            app.mouse_down_center || app.mouse_down_settings,
-                            app.mouse_down_center,
-                        )
+                        app.mouse_down_center || app.mouse_down_settings
                     };
                     if should_capture {
                         let _ = SetCapture(hwnd);
