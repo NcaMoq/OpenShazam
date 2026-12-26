@@ -2952,13 +2952,17 @@ fn validate_shazam_endpoint(endpoint: &str) -> Result<(), Error> {
         ("webv3", "true"),
         ("sampling", "true"),
         ("sharehub", "false"),
-        ("hidelb", "true"),
     ] {
         if seen.get(key) != Some(&value) {
             return Err(Error::InvalidEndpoint(
                 "Shazam query does not match the observed manual-tag template".into(),
             ));
         }
+    }
+    if seen.get("hidelb").is_some_and(|value| *value != "true") {
+        return Err(Error::InvalidEndpoint(
+            "Shazam query contains an unsupported `hidelb` value".into(),
+        ));
     }
     if !seen.contains_key("connected") {
         return Err(Error::InvalidEndpoint(
@@ -5784,6 +5788,19 @@ mod tests {
         .is_err());
         assert!(validate_shazam_endpoint(
             "http://amp.shazam.com/discovery/v5/ja/JP/mac/-/tag/installer-1/tag-2?sync=true&webv3=true&sampling=true&connected=&sharehub=false&hidelb=true"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn manual_tag_route_accepts_config_without_optional_hidelb_parameter() {
+        let template = "https://amp.shazam.com/discovery/v5/ja/JP/mac/-/tag/{inid}/{tagid}?sync=true&webv3=true&sampling=true&connected=&sharehub=false";
+        assert_eq!(
+            resolve_shazam_tag_url(template, "fixture-inid", "fixture-tag", "").unwrap(),
+            "https://amp.shazam.com/discovery/v5/ja/JP/mac/-/tag/fixture-inid/fixture-tag?sync=true&webv3=true&sampling=true&connected=&sharehub=false"
+        );
+        assert!(validate_shazam_endpoint(
+            "https://amp.shazam.com/discovery/v5/ja/JP/mac/-/tag/inid/tag?sync=true&webv3=true&sampling=true&connected=&sharehub=false&hidelb=false"
         )
         .is_err());
     }
