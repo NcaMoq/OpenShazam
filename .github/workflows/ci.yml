@@ -33,7 +33,7 @@ jobs:
       - uses: NuGet/setup-nuget@fd55a6f3b34392fa83fde1454582407d8c714123 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: '1.85.0'
+          toolchain: '1.89.0'
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -117,7 +117,7 @@ jobs:
       - name: Verify installer checksum sidecar
         shell: pwsh
         run: |
-          $installer = Get-ChildItem dist/windows-x64 -Filter 'Shazam-Setup-*-x64.exe' | Select-Object -First 1
+          $installer = Get-ChildItem dist/windows-x64 -Filter 'OpenShazam-Setup-*-x64.exe' | Select-Object -First 1
           if (-not $installer) { throw 'The Inno Setup installer was not produced.' }
           & .\tools\verify-sha256-sidecar.ps1 -Path $installer.FullName | Out-Null
       - name: Build the release manifest verifier
@@ -126,9 +126,9 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ inputs.upload_release_inputs }}
         with:
-          name: Shazam-Windows-x64-validation
+          name: OpenShazam-Windows-x64-validation
           path: |
-            dist/windows-x64/openshazam.exe
+            dist/windows-x64/OpenShazam.exe
             dist/windows-x64/OpenShazam.SettingsHost.dll
             dist/windows-x64/THIRD-PARTY-NOTICES.txt
             dist/windows-x64/Microsoft.WindowsAppRuntime.Bootstrap.dll

@@ -31,7 +31,7 @@ $encoded = [Convert]::ToBase64String($seed)
 
 Push-Location $root
 try {
-    $publicKey = & cargo +1.85.0 run --quiet --locked -p openshazam-update --bin openshazam-update-tool -- `
+    $publicKey = & cargo +1.89.0 run --quiet --locked -p openshazam-update --bin openshazam-update-tool -- `
         public-key $fullPath
     if ($LASTEXITCODE -ne 0) { throw "Could not derive the Ed25519 public key (exit code $LASTEXITCODE)." }
 }

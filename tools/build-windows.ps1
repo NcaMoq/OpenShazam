@@ -1,5 +1,5 @@
 # OpenShazam: native Rust tray popup + IN-PROCESS WinUI 3 Settings XAML island.
-# Run from PowerShell on Windows with Rust 1.85 MSVC, VS C++ v143,
+# Run from PowerShell on Windows with Rust 1.89 MSVC, VS C++ v143,
 # Windows 10+ SDK, NuGet CLI and Windows App SDK runtime.
 param(
     [switch]$Product,
@@ -72,12 +72,12 @@ try {
         /p:_CppCommonExtensionTargets= /t:Rebuild /m /v:minimal
     if ($LASTEXITCODE -ne 0) { throw "In-process WinUI 3 Settings host failed to compile" }
 
-    $cargoArgs = @('+1.85.0', 'build', '--locked', '--release', '-p', 'openshazam', '--bin', 'openshazam')
+    $cargoArgs = @('+1.89.0', 'build', '--locked', '--release', '-p', 'openshazam', '--bin', 'openshazam')
     if ($Product) { $cargoArgs += '--no-default-features' }
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw "Rust Win32/Composition main popup failed to compile" }
 
-    Copy-Item -LiteralPath (Join-Path $root 'target\release\openshazam.exe') -Destination (Join-Path $dist 'openshazam.exe') -Force
+    Copy-Item -LiteralPath (Join-Path $root 'target\release\openshazam.exe') -Destination (Join-Path $dist 'OpenShazam.exe') -Force
     Copy-Item -LiteralPath (Join-Path $root 'apps\openshazam\assets\OpenShazamSquare44.png') `
         -Destination (Join-Path $dist 'OpenShazamSquare44.png') -Force
     $dll = Join-Path $nativeOut 'OpenShazam.SettingsHost.dll'
@@ -129,10 +129,10 @@ try {
     Write-Host "Settings host build output: $nativeOut"
     if ($Product) {
         Write-Host "Product mode: no development CLI; launch with no arguments or 'ui'."
-        Write-Host "Run: $(Join-Path $dist 'openshazam.exe')"
+        Write-Host "Run: $(Join-Path $dist 'OpenShazam.exe')"
     }
     else {
-        Write-Host "Run: $(Join-Path $dist 'openshazam.exe') ui"
+        Write-Host "Run: $(Join-Path $dist 'OpenShazam.exe') ui"
     }
     Write-Host 'The Windows App SDK Runtime is required on target machines.'
 }

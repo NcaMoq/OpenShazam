@@ -109,7 +109,7 @@ try {
         if ([IO.Path]::GetExtension($resolvedPath) -notin @('.exe', '.dll')) {
             throw "Refusing to Authenticode-sign unsupported artifact: $resolvedPath"
         }
-        & $signtool sign /fd SHA256 /td SHA256 /tr 'https://timestamp.digicert.com' /f $pfxPath /p $certificatePassword /d 'Shazam' $resolvedPath
+        & $signtool sign /fd SHA256 /td SHA256 /tr 'https://timestamp.digicert.com' /f $pfxPath /p $certificatePassword /d 'OpenShazam' $resolvedPath
         if ($LASTEXITCODE -ne 0) {
             throw "signtool sign failed for $resolvedPath with exit code $LASTEXITCODE."
         }

@@ -5,22 +5,23 @@
 
 [Setup]
 AppId={{4BA8918E-564F-4D30-9705-A63A48A69977}
-AppName=Shazam
+AppName=OpenShazam
 AppVersion={#ProductVersion}
 AppPublisher=OpenShazam
 AppPublisherURL=https://github.com/NcaMoq/OpenShazam
+MinVersion=10.0.19043
 DefaultDirName={localappdata}\Programs\OpenShazam
 UsePreviousAppDir=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
-DefaultGroupName=Shazam
+DefaultGroupName=OpenShazam
 DisableProgramGroupPage=yes
-UninstallDisplayName=Shazam
-UninstallDisplayIcon={app}\openshazam.exe
+UninstallDisplayName=OpenShazam
+UninstallDisplayIcon={app}\OpenShazam.exe
 SetupIconFile=..\apps\openshazam\assets\OpenShazam.ico
 OutputDir=..\dist\windows-x64
-OutputBaseFilename=Shazam-Setup-{#ProductVersion}-x64
+OutputBaseFilename=OpenShazam-Setup-{#ProductVersion}-x64
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -37,7 +38,7 @@ Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\dist\windows-x64\openshazam.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\windows-x64\OpenShazam.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\windows-x64\OpenShazam.SettingsHost.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\windows-x64\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\windows-x64\Microsoft.WindowsAppRuntime.Bootstrap.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -49,17 +50,17 @@ Source: "..\dist\windows-x64\*.pri"; DestDir: "{app}"; Flags: ignoreversion skip
 Source: "..\target\windows-app-sdk-runtime\WindowsAppRuntimeInstall-x64.exe"; Flags: dontcopy
 
 [Icons]
-Name: "{group}\Shazam"; Filename: "{app}\openshazam.exe"; Parameters: "ui"; WorkingDir: "{app}"
-Name: "{autodesktop}\Shazam"; Filename: "{app}\openshazam.exe"; Parameters: "ui"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\OpenShazam"; Filename: "{app}\OpenShazam.exe"; Parameters: "ui"; WorkingDir: "{app}"
+Name: "{autodesktop}\OpenShazam"; Filename: "{app}\OpenShazam.exe"; Parameters: "ui"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\openshazam.exe"; Parameters: "ui"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,Shazam}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\OpenShazam.exe"; Parameters: "ui"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,OpenShazam}"; Flags: postinstall nowait skipifsilent
 
 [CustomMessages]
-english.RuntimeInstallFailed=Windows App SDK Runtime installation failed with exit code %1. Setup cannot continue because Shazam Settings needs this runtime.
-japanese.RuntimeInstallFailed=Windows App SDK Runtime のインストールに失敗しました (終了コード %1)。Shazam の設定画面に必要なため、セットアップを続行できません。
-english.UninstallCleanupFailed=Some OpenShazam settings or history could not be removed. Close Shazam and manually remove the OpenShazam local data folder and the user registry key under HKEY_CURRENT_USER\Software.
-japanese.UninstallCleanupFailed=OpenShazam の設定または履歴の一部を削除できませんでした。Shazam を終了し、OpenShazam のローカルデータフォルダーと HKEY_CURRENT_USER\Software 内のユーザー設定キーを手動で削除してください。
+english.RuntimeInstallFailed=Windows App SDK Runtime installation failed with exit code %1. Setup cannot continue because OpenShazam Settings needs this runtime.
+japanese.RuntimeInstallFailed=Windows App SDK Runtime のインストールに失敗しました (終了コード %1)。OpenShazam の設定画面に必要なため、セットアップを続行できません。
+english.UninstallCleanupFailed=Some OpenShazam settings or history could not be removed. Close OpenShazam and manually remove the OpenShazam local data folder and the user registry key under HKEY_CURRENT_USER\Software.
+japanese.UninstallCleanupFailed=OpenShazam の設定または履歴の一部を削除できませんでした。OpenShazam を終了し、OpenShazam のローカルデータフォルダーと HKEY_CURRENT_USER\Software 内のユーザー設定キーを手動で削除してください。
 
 [Code]
 const
@@ -98,7 +99,7 @@ end;
 
 function StartupCommandFor(const InstallDir: String): String;
 begin
-  Result := '"' + AddBackslash(RemoveBackslashUnlessRoot(InstallDir)) + 'openshazam.exe" ui --startup';
+  Result := '"' + AddBackslash(RemoveBackslashUnlessRoot(InstallDir)) + 'OpenShazam.exe" ui --startup';
 end;
 
 function InitializeSetup(): Boolean;

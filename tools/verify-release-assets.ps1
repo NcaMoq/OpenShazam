@@ -15,8 +15,8 @@ if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -or
 $runnerTempDirectory = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd([IO.Path]::DirectorySeparatorChar)
 $verificationDirectory = [IO.Path]::GetFullPath((Join-Path $runnerTempDirectory ("openshazam-release-verify-{0}" -f [guid]::NewGuid().ToString('N'))))
 $expectedNames = @(
-    "Shazam-Setup-$Version-x64.exe",
-    "Shazam-Setup-$Version-x64.exe.sha256",
+    "OpenShazam-Setup-$Version-x64.exe",
+    "OpenShazam-Setup-$Version-x64.exe.sha256",
     'OpenShazam-update.json',
     'OpenShazam-update.json.sig'
 )
@@ -48,7 +48,7 @@ try {
         throw 'The uploaded release is not the expected unpublished draft.'
     }
 
-    $installerName = "Shazam-Setup-$Version-x64.exe"
+    $installerName = "OpenShazam-Setup-$Version-x64.exe"
     $installerPath = Join-Path $verificationDirectory $installerName
     $manifestPath = Join-Path $verificationDirectory 'OpenShazam-update.json'
     $signaturePath = Join-Path $verificationDirectory 'OpenShazam-update.json.sig'
