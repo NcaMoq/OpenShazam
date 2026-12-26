@@ -222,6 +222,7 @@ Assert-Contains $licenseGenerator '--offline' 'Third-party notices must be gener
 Assert-True ($licenseGenerator.IndexOf('cargo fetch --manifest-path') -lt $licenseGenerator.IndexOf('--offline')) 'All locked crate sources must be fetched before offline license analysis.'
 Assert-Contains $licenseGenerator 'THIRD-PARTY-NOTICES\.txt is stale' 'The notice generation step must fail when the committed third-party notices do not match the locked dependency graph.'
 Assert-Contains $licenseGenerator '\$generatedNoticeText = \[IO\.File\]::ReadAllText\(\$generatedNoticePath\) -replace "`r`n\?", "`n"' 'Generated license text must be normalized to LF before comparison so Windows checkout line endings do not cause false stale notices.'
+Assert-Contains $licenseGenerator '\[regex\]::Replace\(\$generatedNoticeText' 'Generated license text must strip trailing whitespace so the tracked notice stays clean and deterministic.'
 Assert-Contains $licenseGenerator '\$trackedNoticeText = \[IO\.File\]::ReadAllText\(\$trackedNoticePath\) -replace "`r`n\?", "`n"' 'The reviewed notice file must be normalized to LF before comparison.'
 Assert-Contains $licenseGenerator '\$generatedNoticeText -cne \$trackedNoticeText[\s\S]*Copy-Item.*trackedNoticePath' 'CI must compare the complete normalized license text with the reviewed repository copy before staging it.'
 Assert-NotContains $licenseGenerator 'Get-FileHash.*generatedNoticePath|Get-FileHash.*trackedNoticePath' 'License freshness checks must not depend on platform-specific newline bytes.'
