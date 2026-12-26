@@ -2238,12 +2238,15 @@ mod tests {
         let backend = MockBackend::default();
         let emitters = Arc::clone(&backend.session_events);
         let controller = ApplicationController::spawn(backend, 8, 8).unwrap();
-        let auto = controller
+        let auto_start = controller
             .commands
             .start_auto(RecognitionContext::Background)
-            .unwrap()
-            .session_id;
+            .unwrap();
+        let auto = auto_start.session_id;
         next_event(&controller);
+        wait_for_command_status(&controller, auto_start.command_id, |status| {
+            *status == CommandStatus::Running
+        });
         let emitter = session_emitter(&emitters, auto);
         emitter
             .emit(
